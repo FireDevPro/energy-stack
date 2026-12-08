@@ -162,13 +162,41 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
     removes the bias, but its CI is then the widest of all.
   - It also switches the controller 60 times a season.
 
+## Comparator decision (2026-12-08)
+
+**Arm A is a well-designed schedule, not a "typical home".** The study is
+meant for an OSF-registered research audience, not only the ComEd
+Hourly Pricing community. So the comparison is set up to survive the main
+criticism of residential smart-control studies: inflated savings against weak
+baselines.
+
+- **Primary (experimental):** the designed original 4-period schedule (ASHRAE
+  55, EPA guidance, ComEd DTOD windows) against the same schedule plus the
+  spike controller. The estimand is what price awareness adds on top of good
+  practice.
+- **Secondary (model-based, pre-registered):** a typical-home baseline with
+  and without the controller. "Typical" must be anchored to a documented
+  default: the thermostat's factory program, ENERGY STAR / DOE guidance or
+  EIA RECS setpoints. It is reported as modelled and calibrated against the
+  2027 A/B result. The model's pre-registered prediction of the A/B effect is
+  the check on whether its typical-home numbers can be trusted.
+
+What the model suggests for the typical-home case (Jun – Sep 2026):
+
+| Setup | Cost | With controller | Controller effect |
+|---|---|---|---|
+| Constant 72–76°F, no schedule | $534–689 | $363–482 | −$171 to −$207 (30–32%) |
+| Designed schedule | $354 | $269 | −$85 (24%) |
+
+The controller saves a similar *share* either way. Most of the extra dollars in
+a typical home come from the schedule itself, which needs no controller.
+
 ## Recommendations for the pre-registration
 
 1. **Arm A program:** decide first, because it halves or doubles the expected
    effect. Then freeze the program and the controller config.
-   - **The original 4-period schedule is the natural choice.** It is the
-     designed, DTOD-aligned baseline, and its Arm B has the fewest hours
-     above 80°F.
+   - **Decided 2026-12-08: the original 4-period schedule** (see the
+     comparator decision above).
    - **The thermostat must be reprogrammed back to it before the freeze**,
      because it currently runs the drifted version.
 2. **Block length: 7-day blocks** switching Monday 00:00 CT. Primary analysis
