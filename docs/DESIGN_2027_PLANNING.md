@@ -172,7 +172,8 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
 | Arm B release / rebound | No change unless the model shows a clear gain before the freeze |
 | Control path | TCC cloud through 2028; local control after the follow-up |
 | Capacity protection | Proposed: shared protocol in **both** arms on flagged days, flag days kept in the analysis (see below). Pending sign-off |
-| Sensors to add before arm 1 | Attic, 1F living room, supply air; second CT set under investigation |
+| Thermostat control sensing | Proposed: average two RedLINK sensors (C7189R1004): the existing 2F primary bedroom (door closed) + a new one in the 1F kitchen hallway (open to the living room, tees to the foyer). Install this winter so the model can be refit and Arm A setpoints checked before the freeze; frozen through 2028. Pending: CTK04 averaging menu confirmed from its install guide |
+| Sensors to add before arm 1 | WH31 beside each RedLINK sensor (control-temperature proxy at 0.18°F resolution), attic and supply-air probes (WN34-type; ingest change needed), second CT set under investigation. The office (desk) is already covered by the gateway |
 
 ## Capacity protection as a shared protocol (proposal)
 
