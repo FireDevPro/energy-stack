@@ -13,8 +13,8 @@ Two questions:
 2. Value. Forecast-triggered strategies run with the controller still on:
    keep the current program on normal days, and switch to a pre-cool program
    only on flagged days. Each is costed (supply + DTOD), comfort-scored, and
-   checked for HVAC load during the estimated 2026 5CP hours, which set next
-   year's capacity PLC.
+   checked for HVAC load during the 2026 capacity hours (PJM's official 5CP plus
+   the ComEd-zone five peaks), which set next year's capacity PLC.
 
 Capacity obligation, per ComEd's Hourly Pricing FAQ and CUB (2026-06-23):
 - **Hours:** the customer's demand is averaged over 10 hours of the prior summer.
@@ -24,10 +24,16 @@ Capacity obligation, per ComEd's Hourly Pricing FAQ and CUB (2026-06-23):
 - **Billed quantity:** the "Capacity Charge N kW" on the bill is
   Capacity PLC x scaling factor (0.97854) x forecast pool requirement (0.9291).
   7.01 kW x $10.11236 = $70.89, matching the bill.
-- **Peak selection:** both sets of peaks are estimated from pjm.metered_load as
-  the top-5 daily peaks on weekdays, excluding NERC holidays.
-
-Neither official list was in Influx on 2026-11-19.
+- **PJM five peaks:** PJM's official list (``pjm.coincident_peak``, scraped from
+  PJM's annual "Summer YYYY Peaks and 5CPs" PDF; 2026 published 2026-11-16) when
+  it is in Influx. Otherwise estimated from pjm.metered_load as the top-5 daily
+  peaks on weekdays, NERC holidays out. PJM treated Fri Jul 3 2026 as the
+  observed Independence Day holiday; the official list has Tue Sep 1 instead.
+- **ComEd five peaks:** no official list found. Computed per PJM OATT Attachment
+  M-2: "the five hours occurring on different calendar days in a summer during
+  which the electric system served by ComEd experiences its five highest daily
+  summer demands". No weekday or holiday exclusion. ComEd-zone metered load is
+  used as published (not unrestricted, i.e. without demand-response add-backs).
 """
 from __future__ import annotations
 
@@ -48,10 +54,9 @@ SCALING_FACTOR = 0.97854  # CUB, 2026-06-23
 FORECAST_POOL_REQUIREMENT = 0.9291  # CUB, 2026-06-23
 BILLED_FACTOR = SCALING_FACTOR * FORECAST_POOL_REQUIREMENT
 LOSS_FACTORS = (1.00, 1.05, 1.10)  # bracket; ComEd's T&D loss adjustment not confirmed here
-# NERC holidays Jun-Sep 2026: Independence Day falls on Saturday Jul 4 and Labor Day on Mon Sep 7.
-# Whether Fri Jul 3 counts as a holiday for the PJM peak list is reported both ways.
-HOLIDAYS = ("2026-09-07",)
-JULY3_AMBIGUOUS = "2026-07-03"
+# NERC holidays Jun-Sep 2026 for the PJM estimate fallback: Independence Day (Sat Jul 4) was
+# observed Fri Jul 3 (PJM's official 2026 5CP list skips it), Labor Day Mon Sep 7.
+HOLIDAYS = ("2026-07-03", "2026-09-07")
 
 FLAGS: dict[str, tuple[str, float, str]] = {
     # name: (predictor column, threshold, when known)
@@ -138,21 +143,48 @@ def _metered_load() -> pd.DataFrame:
   |> keep(columns: ["_time", "zone", "_value"])''')
 
 
-def peak_hours(zone: str, exclude_july3: bool) -> pd.DataFrame:
-    """Top-5 daily-peak hours for ``zone`` ("RTO" or "CE"), Jun-Sep 2026, weekdays, NERC holidays out."""
+def official_5cp(year: int = 2026) -> pd.DataFrame:
+    """PJM's official 5CP hours for ``year`` from ``pjm.coincident_peak`` (hour-beginning, local tz).
+
+    Empty if not yet scraped into Influx (deploy/energy-stack/scripts/scrape_pjm_5cp_pdf.py).
+    """
+    cp = data.raw_series(f"pjm_cp_{year}", f'''from(bucket: "energy") |> range(start: {year}-05-01T00:00:00Z, stop: {year}-11-01T00:00:00Z)
+  |> filter(fn: (r) => r._measurement == "pjm.coincident_peak" and r._field == "peak_load_mw" and r.summer_year == "{year}")
+  |> keep(columns: ["_time", "peak_rank", "_value"])''')
+    if cp.empty:
+        return pd.DataFrame(columns=["hour", "mw", "set", "source"])
+    cp = cp.sort_values("peak_rank")
+    return pd.DataFrame({"hour": cp["_time"].to_numpy(), "mw": cp["_value"].astype(float).to_numpy(),
+                         "set": "RTO", "source": "official"})
+
+
+def peak_hours(zone: str) -> pd.DataFrame:
+    """Top-5 daily-peak hours for ``zone``, Jun-Sep 2026, from pjm.metered_load.
+
+    ``"CE"``: every calendar day counts (tariff definition of the ComEd five peaks).
+    ``"RTO"``: weekdays, NERC holidays out (the PJM 5CP convention); only a fallback
+    for when the official list is not in Influx.
+    """
     ml = _metered_load()
     s = ml[ml.zone == zone].set_index("_time")["_value"].sort_index().loc[WINDOW[0]:WINDOW[1]]
-    excl = list(HOLIDAYS) + ([JULY3_AMBIGUOUS] if exclude_july3 else [])
-    days = s.index.normalize()
-    keep = (s.index.day_of_week < 5) & ~days.isin(pd.DatetimeIndex(excl).tz_localize(s.index.tz))
-    s = s[keep]
+    if zone == "RTO":
+        days = s.index.normalize()
+        keep = (s.index.day_of_week < 5) & ~days.isin(pd.DatetimeIndex(list(HOLIDAYS)).tz_localize(s.index.tz))
+        s = s[keep]
     daily = s.groupby(s.index.normalize()).agg(["max", "idxmax"]).sort_values("max", ascending=False).head(5)
-    return pd.DataFrame({"hour": daily["idxmax"].to_numpy(), "mw": daily["max"].to_numpy(), "set": zone})
+    return pd.DataFrame({"hour": daily["idxmax"].to_numpy(), "mw": daily["max"].to_numpy(), "set": zone,
+                         "source": "estimated"})
 
 
-def capacity_hours(exclude_july3: bool = False) -> pd.DataFrame:
-    """The 10 hours ComEd averages: 5 PJM RTO peaks + 5 ComEd-zone peaks (a day can appear in both)."""
-    return pd.concat([peak_hours("RTO", exclude_july3), peak_hours("CE", exclude_july3)], ignore_index=True)
+def capacity_hours() -> pd.DataFrame:
+    """The 10 hours ComEd averages: 5 PJM peaks (official when available) + 5 ComEd-zone peaks.
+
+    A day can appear in both sets; it then counts twice, as in the tariff's two averages.
+    """
+    rto = official_5cp()
+    if len(rto) != 5:
+        rto = peak_hours("RTO")
+    return pd.concat([rto, peak_hours("CE")], ignore_index=True)
 
 
 def projected_billed_kw(avg_kw: float) -> dict[str, float]:
@@ -160,8 +192,8 @@ def projected_billed_kw(avg_kw: float) -> dict[str, float]:
 
 
 def estimated_5cp() -> pd.DataFrame:
-    """Back-compat: the PJM RTO set only."""
-    return peak_hours("RTO", exclude_july3=False).rename(columns={"mw": "rto_mw"})
+    """Back-compat: the PJM RTO set only (official when available)."""
+    return capacity_hours().query("set == 'RTO'").drop(columns="source").rename(columns={"mw": "rto_mw"})
 
 
 def circuits_hourly() -> pd.DataFrame:
@@ -258,7 +290,7 @@ def evaluate(p: Params, w: pd.DataFrame, curve: cf.PowerCurve, offset: dict[int,
     rh = ci["rh"].set_index("_time")["_value"].sort_index()
     base_run = ctl.run_controller(cf.OBSERVED_PROGRAM_F, price, rh, idx)
     d = daily_predictors(w, base_run.tier_5min)
-    cp = capacity_hours(exclude_july3=False)
+    cp = capacity_hours()
     hvac_meas = w["hvac_kw"].resample("1h").mean()
     mains = house_mains_hourly()
     cp["house_kw_measured"] = [float(mains.get(t, np.nan)) for t in cp["hour"]]

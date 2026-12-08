@@ -55,12 +55,13 @@ experiment is still the authoritative cost test. Code: [`tools/thermal_model/`](
 - **PJM forecasts matter most for capacity, not energy.**
   - **Capacity hours:** ComEd sets the capacity obligation from your average
     demand over 10 hours of the prior summer (PJM's 5 system peaks plus ComEd's
-    5 zone peaks). Estimated 2026 hours caught the house at **2.67 kW** on
-    average.
+    5 zone peaks). The 2026 hours (PJM's official list, published
+    2026-11-16, plus the ComEd-zone peaks computed per the tariff) caught the
+    house at **2.63 kW** on average.
   - **Projection:** with ComEd's billing factors, today's 7.01 kW billed
-    obligation would fall to **~2.4–2.7 kW**, about $527–557/yr lower at
+    obligation would fall to **~2.4–2.6 kW**, about $532–561/yr lower at
     today's rate. That is projected, not realized: confirm it against the
-    official peak lists and the June 2027 bill.
+    June 2027 bill.
   - **Advance warning:** one day-before flag (ComEd-zone forecast ≥ 19 GW,
     13 weekdays) covered every one of those days.
   - **Energy:** forecast-gated pre-cooling barely changes the energy bill
@@ -623,32 +624,49 @@ DTOD, Jun 1 – Sep 30; ranges cover the 50% / 70% stage-1 assumptions.
 - **When it changes.** Summer 2026's hours set the obligation billed from
   June 2027.
 
-**Estimated 2026 hours.** Official lists were not in Influx on 2026-11-19.
-Each set is the top 5 daily peaks on weekdays, NERC holidays excluded, from
-`pjm.metered_load`. Fri Jul 3 is kept because NERC does not shift a Saturday
-holiday; excluding it swaps in Sep 1 and changes the average by −0.04 kW.
+**The 2026 hours** (updated 2026-12-08).
+- **PJM set: official.** PJM published its 2026 5CP list on 2026-11-16
+  ("Summer 2026 Peaks and 5CPs"; now in `pjm.coincident_peak`). All five are
+  4–5pm Central (hour ending 18:00 EPT). Four match the November estimate. PJM
+  treated **Fri Jul 3** as the observed Independence Day holiday and has **Tue
+  Sep 1** instead, which lowers the 10-hour mean by 0.04 kW.
+- **ComEd set: computed, no official list found.** PJM's tariff (OATT
+  Attachment M-2) defines the ComEd five peaks as "the five hours occurring on
+  different calendar days in a summer during which the electric system served
+  by ComEd experiences its five highest daily summer demands". Weekends and
+  holidays count, unlike the PJM set. Recomputed that way from PJM's verified
+  ComEd-zone metered load, after backfilling the hours missing from Influx
+  (Jul 2; Sep 4–9, including Labor Day weekend), the set is unchanged. The
+  nearest miss is Fri Sep 4 (20,312 MW, vs 20,598 MW for fifth place).
+- **One residual doubt.** PJM's peak tables are "unrestricted": demand-response
+  reductions are added back. On Jul 2 that puts the ComEd zone at 20,138 MW at
+  the PJM peak hour against 19,685 MW metered. If ComEd ranks its days on
+  unrestricted load, Jul 2 could compete, but it would still need to clear
+  20,598 MW.
+
+PJM rows show PJM's official RTO MW; ComEd rows show metered ComEd-zone MW.
 
 | Set | Hour | Zone MW | House kW | HVAC kW | Fcst rank: RTO morning / ComEd day-before |
 |---|---|---|---|---|---|
-| PJM | Thu Jul 2, 4pm | 162,221 | 1.56 | 0.00 | 1 / 5 |
-| PJM | Wed Jul 1, 4pm | 161,600 | 2.82 | 1.61 | 3 / 3 |
-| PJM | Wed Jul 15, 4pm | 158,676 | 3.10 | 1.28 | 2 / 2 |
-| PJM | Fri Jul 3, 4pm | 154,388 | 2.15 | 0.00 | 4 / 18 |
-| PJM | Thu Jul 16, 4pm | 153,784 | 2.10 | 0.06 | 5 / 7 |
+| PJM | Thu Jul 2, 4pm | 165,910 | 1.56 | 0.00 | 1 / 5 |
+| PJM | Wed Jul 1, 4pm | 161,118 | 2.82 | 1.61 | 3 / 3 |
+| PJM | Wed Jul 15, 4pm | 158,408 | 3.10 | 1.28 | 2 / 2 |
+| PJM | Thu Jul 16, 4pm | 153,226 | 2.10 | 0.06 | 5 / 7 |
+| PJM | **Tue Sep 1, 4pm** | 152,035 | 1.78 | 0.00 | 8 / 10 |
 | ComEd | Wed Sep 2, 4pm | 21,228 | 1.97 | 0.00 | 11 / 6 |
 | ComEd | **Tue Jun 30, 5pm** | 20,677 | **6.46** | **4.00** | 9 / 4 |
 | ComEd | Tue Sep 1, 4pm | 20,633 | 1.78 | 0.00 | 8 / 10 |
 | ComEd | Tue Jul 14, 5pm | 20,612 | 1.60 | 0.19 | 6 / 1 |
 | ComEd | Wed Jul 15, 4pm | 20,598 | 3.10 | 1.28 | 2 / 2 |
-| **10-hour mean** | | | **2.67** | **0.84** | |
+| **10-hour mean** | | | **2.63** | **0.84** | |
 
-**Projected billed obligation.** 2.67 kW × loss factor (1.00–1.10) × 0.9092
-gives **2.42–2.67 kW**, against 7.01 kW today. That's $527–557/yr lower *at
+**Projected billed obligation.** 2.63 kW × loss factor (1.00–1.10) × 0.9092
+gives **2.39–2.63 kW**, against 7.01 kW today. That's $532–561/yr lower *at
 today's rate and factors*. Shifting the hours by ±1 h moves the 10-hour mean
 by at most −0.4 kW.
 
 Why it is "projected":
-- the peak hours are estimates,
+- the ComEd-zone hours are computed, not published (the PJM hours are official),
 - the loss factor is bracketed, not confirmed,
 - the 2027/28 rate and factors will differ.
 
@@ -679,10 +697,10 @@ Billed kW assumes a 1.05 loss factor; ranges are 50% / 70% stage-1.
 
 | Protocol on flagged days | HVAC at the 10 hours | Billed capacity | Capacity vs current | Energy | Flagged days: >80°F h | 3–6pm mean | Morning mean |
 |---|---|---|---|---|---|---|---|
-| Current program | 0.61 / 0.68 kW | 2.32 / 2.39 kW | — | — | 45 / 51 | 79.1 / 79.2°F | 75.4°F |
-| 26.5°C 3–6pm only | 0.39 kW | 2.12 kW | −$25 / −33 | −$1 | 49 / 55 | 79.1 / 79.3°F | 75.4°F |
-| **Pre-cool 23.0°C 3am–1pm + 26.5°C 3–6pm** | **0.00 / 0.09 kW** | **1.74 / 1.83 kW** | **−$70 / −68** | **+$0.2–0.4** | **15.5 / 21** | **77.6 / 77.8°F** | 73.7 / 73.9°F |
-| Full: 22.5°C pre-cool, 26.5°C 1–7pm | 0.00 kW | 1.74 kW | −$70 / −79 | −$0.1 to +$0.4 | 12.5 / 15 | 76.9 / 77.1°F | 73.1 / 73.3°F |
+| Current program | 0.61 / 0.68 kW | 2.28 / 2.35 kW | — | — | 45 / 51 | 79.1 / 79.2°F | 75.4°F |
+| 26.5°C 3–6pm only | 0.39 kW | 2.08 kW | −$25 / −33 | −$1 | 49 / 55 | 79.1 / 79.3°F | 75.4°F |
+| **Pre-cool 23.0°C 3am–1pm + 26.5°C 3–6pm** | **0.00 / 0.09 kW** | **1.71 / 1.79 kW** | **−$70 / −68** | **+$0.2–0.4** | **15.5 / 21** | **77.6 / 77.8°F** | 73.7 / 73.9°F |
+| Full: 22.5°C pre-cool, 26.5°C 1–7pm | 0.00 kW | 1.71 kW | −$70 / −79 | −$0.1 to +$0.4 | 12.5 / 15 | 76.9 / 77.1°F | 73.1 / 73.3°F |
 
 - **A window without pre-cool barely helps** and makes the afternoon *hotter*.
 - **The selective pre-cool + 3–6pm window** removes nearly all HVAC load from
@@ -933,6 +951,18 @@ retry-next-tick absorb the flakiness.
 doc exactly (2026-11-19, data through 2026-11-19 18:00 UTC; DTOD rates from
 the Jun–Oct 2026 bills, encoded in `counterfactual.DTOD_PERIODS`).
 
+**Capacity hours since 2026-12-08:** `pjm` reads PJM's official 5CP from
+`pjm.coincident_peak` (scrape it first with
+`deploy/energy-stack/scripts/scrape_pjm_5cp_pdf.py --year 2026`) and computes
+the ComEd five peaks over all calendar days. Only the capacity section and the
+billed-capacity column of the selective-protection table changed. The rest of
+the `pjm` output was unchanged at the doc's rounding.
+
+**Data note:** `pjm.metered_load` for zone `RTO` holds a second series tagged
+`is_verified=true`, 448 hours of ~38 GW values (not the RTO total) on 19 days.
+Queries must take the per-hour max, as `pjm_value._metered_load` does. Sums or
+means over the raw series are wrong. Fixing the poller is a separate item.
+
 One exception: the Haven blower-state table in
 [Data](#data-what-changed-since-june) is a one-off check from 2026-11-20, not
 a tool command. The table uses the cached 15-minute season frame. The settling
@@ -970,9 +1000,10 @@ In priority order:
    - Treat ≥ 19 GW as a candidate threshold, tuned on one summer. Compare it
      against a ranking rule (e.g. top-N forecast days so far this summer)
      before automating.
-3. **Confirm the official peaks and billing.** Check PJM's official 2026 5CP
-   and ComEd's zone peak hours against the estimates here, and the June 2027
-   bill against the ~2.4–2.7 kW expected.
+3. **Confirm the billing.** PJM's official 2026 5CP is in (2026-12-08; see
+   [Capacity](#capacity-the-bigger-lever-projected-not-yet-realized)); the
+   ComEd-zone hours are computed per the tariff. Check the June 2027 bill
+   against the ~2.4–2.6 kW expected.
 4. **Selective pre-cool, then peak protection.** If afternoon comfort
    matters, trial **24.0°C night → 23.0°C from 3am → 25.5°C from 1pm, with the
    controller on**, on matched hot days next summer. Compare HVAC $ (supply and
