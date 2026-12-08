@@ -568,7 +568,7 @@ Labels: `service` (compose service name), `container`, `project`, `stream`. The 
 
 **No env on either container** — config files mounted from `loki/loki-config.yml` and `alloy/config.alloy`. Alloy's UI/metrics listener is bound to 127.0.0.1 inside its container (not published).
 
-**Loki healthcheck:** `wget /ready`.
+**Loki healthcheck:** none in compose. The 3.4+ image is distroless (no shell or wget), so check readiness from the Pi host: `curl localhost:3100/ready`. The first start after an upgrade takes about 2–3 minutes.
 
 **Querying logs:**
 
