@@ -28,6 +28,7 @@ from .app import (
     Config,
     PJMClient,
     Schedule,
+    ImplausibleRowsError,
     _check_rto_metered_load_rows_per_hour,
     _parse_ept,
     build_da_lmp_points,
@@ -48,6 +49,7 @@ from .app import (
     fetch_rt_lmp_recent,
     poll_once,
     seconds_to_next_aligned_tick,
+    validate_metered_load_items,
 )
 
 CHICAGO = ZoneInfo("America/Chicago")
@@ -986,18 +988,133 @@ def test_metered_load_points_count():
     assert len(pts) == 24
 
 
-def test_metered_load_carries_zone_and_verification_tags():
+def _tags_and_fields(line: str) -> tuple[str, str]:
+    """Split a line-protocol string into its tag set and field set."""
+    series, fields, _ts = line.rsplit(" ", 2)
+    return series, fields
+
+
+def test_metered_load_carries_zone_tag_and_verification_field():
     [pt] = build_metered_load_points([_metered_item(13, 14500.5)])
-    line = _line(pt)
-    assert "pjm.metered_load" in line
-    assert "zone=CE" in line  # NOTE: not COMED — see COMED_METERED_ZONE constant
-    assert "is_verified=true" in line
-    assert "mw=14500.5" in line
+    series, fields = _tags_and_fields(_line(pt))
+    assert series.startswith("pjm.metered_load,")
+    assert "zone=CE" in series  # NOTE: not COMED — see COMED_METERED_ZONE constant
+    assert "is_verified" not in series  # a field, not part of the series key
+    assert "is_verified=true" in fields
+    assert "mw=14500.5" in fields
 
 
 def test_metered_load_unverified_rows_marked():
     [pt] = build_metered_load_points([_metered_item(0, verified=False)])
-    assert "is_verified=false" in _line(pt)
+    _series, fields = _tags_and_fields(_line(pt))
+    assert "is_verified=false" in fields
+
+
+def test_metered_load_verification_flip_keeps_one_series():
+    """The 2026-12-08 bug: the same hour fetched once unverified and once
+    verified must land in the SAME series so the later write replaces the
+    earlier one, instead of leaving a parallel orphan series."""
+    [a] = build_metered_load_points([_metered_item(13, 14500.0, verified=False)])
+    [b] = build_metered_load_points([_metered_item(13, 14600.0, verified=True)])
+    assert _tags_and_fields(_line(a))[0] == _tags_and_fields(_line(b))[0]
+
+
+# ---- validate_metered_load_items ----
+
+
+def _rto_item(hour: int, mw: float, verified: bool = False) -> dict[str, Any]:
+    return {"datetime_beginning_ept": f"2026-06-09T{hour:02d}:00:00", "zone": "RTO",
+            "load_area": "RTO", "mw": mw, "is_verified": verified}
+
+
+def test_validate_keeps_plausible_rows():
+    items = [_rto_item(h, 120000.0 + h) for h in range(3)]
+    kept, problems = validate_metered_load_items(items, "RTO")
+    assert kept == items
+    assert problems == []
+
+
+def test_validate_rejects_partial_rto_aggregate():
+    """The observed failure: a 'verified' zone=RTO row of ~38 GW."""
+    items = [_rto_item(14, 116714.3), _rto_item(15, 38779.96, verified=True)]
+    kept, problems = validate_metered_load_items(items, "RTO")
+    assert kept == [items[0]]
+    assert len(problems) == 1 and "38780" in problems[0]
+
+
+def test_validate_rejects_comed_out_of_range_and_bad_mw():
+    items = [_metered_item(1, 14000.0), _metered_item(2, 45000.0), _metered_item(3, 1000.0),
+             {**_metered_item(4), "mw": None}, {**_metered_item(5), "mw": "n/a"}]
+    kept, problems = validate_metered_load_items(items, "CE")
+    assert kept == [items[0]]
+    assert len(problems) == 4
+
+
+def test_validate_rejects_wrong_zone():
+    items = [{**_rto_item(14, 20000.0), "zone": "CE"}]
+    kept, problems = validate_metered_load_items(items, "RTO")
+    assert kept == [] and "zone='CE'" in problems[0]
+
+
+def test_validate_drops_every_row_of_a_duplicated_hour():
+    items = [_rto_item(14, 120000.0), _rto_item(14, 121000.0), _rto_item(15, 122000.0)]
+    kept, problems = validate_metered_load_items(items, "RTO")
+    assert kept == [items[2]]
+    assert problems == ["2026-06-09T14:00:00 x2 rows"]
+
+
+def test_validate_unknown_zone_has_no_range():
+    items = [{**_rto_item(14, 3.0), "zone": "XX"}]
+    kept, problems = validate_metered_load_items(items, "XX")
+    assert kept == items and problems == []
+
+
+def test_rto_fetcher_raises_with_good_points_when_rows_rejected(capsys):
+    response = [_rto_item(14, 116714.3), _rto_item(15, 38779.96, verified=True)]
+
+    class FakeClient:
+        async def fetch(self, feed: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            return response
+
+    cfg = MagicMock()
+    cfg.tz = CHICAGO
+    now_local = datetime(2026, 6, 9, 16, 0, tzinfo=CHICAGO)
+    with pytest.raises(ImplausibleRowsError) as ei:
+        asyncio.run(fetch_metered_load_recent_rto(cast(PJMClient, FakeClient()), cfg, now_local))
+    assert len(ei.value.points) == 1
+    assert "mw=116714.3" in _line(ei.value.points[0])
+    assert "rejected 1 of 2" in str(ei.value)
+    assert "metered_load_rows_rejected" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_poll_once_writes_good_rows_and_reports_failure_on_rejects(monkeypatch):
+    """Rejected rows must alert (feed_status success=false) without losing
+    the rows that passed validation."""
+    cfg = _stub_config_at(monkeypatch, datetime(2026, 12, 8, 4))  # 04:00 CT: only hourly feeds due
+
+    async def fake_fetch(feed, params):
+        if feed == "hrl_load_metered" and params.get("zone") == "RTO":
+            return [_rto_item(1, 90000.0), _rto_item(2, 5100.0, verified=True)]
+        if feed == "hrl_load_metered":
+            return [_metered_item(1, 11000.0)]
+        return []
+
+    client = MagicMock()
+    client.fetch = fake_fetch
+    write_api = MagicMock()
+    await poll_once(client, write_api, cfg)
+
+    lines = [_line(pt) for call in write_api.write.call_args_list for pt in call.kwargs["record"]]
+    metered = [ln for ln in lines if ln.startswith("pjm.metered_load,")]
+    assert any("zone=RTO" in ln and "mw=90000" in ln for ln in metered)
+    assert not any("mw=5100" in ln for ln in metered)
+    status = [ln for ln in lines if ln.startswith("pjm.feed_status,")]
+    rto_status = [ln for ln in status if "feed=hrl_load_metered_rto" in ln]
+    assert rto_status and "success=false" in rto_status[0]
+    assert "ImplausibleRowsError" in rto_status[0]
+    ce_status = [ln for ln in status if "feed=hrl_load_metered," in ln]
+    assert ce_status and "success=true" in ce_status[0]
 
 
 # =========================================================================
@@ -1239,6 +1356,10 @@ async def test_poll_once_continues_when_one_feed_fails(monkeypatch, tmp_path):
         calls.append((feed, params))
         if feed == "load_frcstd_7_day":
             raise RuntimeError("PJM HTTP 500")
+        if feed == "hrl_load_metered" and params.get("zone") == "RTO":
+            # Realistic per-scope response: validation rejects a CE row (or a
+            # CE-sized value) returned for a zone=RTO request.
+            return [{**_metered_item(13, 140000.0), "zone": "RTO", "load_area": "RTO"}]
         if feed == "hrl_load_metered":
             return [_metered_item(13, 14000.0)]
         if feed == "inst_load":
@@ -1697,7 +1818,9 @@ def test_rto_tripwire_runs_inside_rto_fetcher(capsys):
     cfg.tz = CHICAGO
     now_local = datetime(2026, 7, 15, 14, 0, tzinfo=CHICAGO)
 
-    asyncio.run(fetch_metered_load_recent_rto(cast(PJMClient, FakeClient()), cfg, now_local))
+    # The duplicated hour is also dropped by validation, which raises.
+    with pytest.raises(ImplausibleRowsError):
+        asyncio.run(fetch_metered_load_recent_rto(cast(PJMClient, FakeClient()), cfg, now_local))
     captured = capsys.readouterr()
     assert "rto_metered_load_unexpected_rows_per_hour" in captured.out
 
@@ -1725,7 +1848,10 @@ def test_comed_metered_does_not_run_rto_tripwire(capsys):
     cfg.tz = CHICAGO
     now_local = datetime(2026, 7, 15, 14, 0, tzinfo=CHICAGO)
 
-    asyncio.run(fetch_metered_load_recent(cast(PJMClient, FakeClient()), cfg, now_local))
+    # Validation drops the duplicated hour for any zone (and raises), but the
+    # RTO-specific tripwire warn must not fire for ComEd.
+    with pytest.raises(ImplausibleRowsError):
+        asyncio.run(fetch_metered_load_recent(cast(PJMClient, FakeClient()), cfg, now_local))
     captured = capsys.readouterr()
     assert "rto_metered_load_unexpected_rows_per_hour" not in captured.out
 
