@@ -73,8 +73,14 @@ re-runnable (`--refresh` forces a re-pull). Results are written as JSON to
 - **`comed.prices` carries two `period_type`s** (`5min`, `hourly_avg`). Only `5min` is pulled.
 - **Refoss comes from `energy-longterm` 1-min aggregates.** Six months of raw
   30 s data from three channels is too heavy a query for the Pi.
-- `ch8_temp_f` (≈3.8°F below the house mean, presumed basement) and Haven
-  return-air temperature (sd 2°F vs the rooms) are pulled but not used as the target.
+- `ch8_temp_f` (≈3.8°F below the house mean, presumed basement) is pulled but
+  not used as the target.
+- **Haven (`haven.indoor` `temperature_c`, here `haven_f`) is valid only while
+  the blower runs.** The monitor sits in the return duct just before the air
+  handler. With the blower off it reads standing duct air, 3.4°F below the
+  rooms. Gate it on `blower_cfm > 0` and drop the first ~10 minutes after a
+  blower start. It is pulled but not used as the target; the doc's data
+  section has the numbers.
 
 ## Why one-node, not two-node
 

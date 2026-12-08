@@ -71,6 +71,12 @@ out to analysis.
   the pjm-dm2-poller consumes those feeds
 - [docs/COMFORTNET_USE_CASES.md](docs/COMFORTNET_USE_CASES.md) —
   ComfortNet bus integration scenarios
+- [docs/THERMOSTAT_LOCAL_CONTROL.md](docs/THERMOSTAT_LOCAL_CONTROL.md) —
+  draft: routes to thermostat control without the TCC cloud. Preferred path
+  is a ComfortBridge board swap (PCBKF204S) plus a Venstar T7900 on its local
+  API; includes the recovered June 2026 record, the open items to check
+  before buying, and the alternatives examined (CT-485 bus writes, a public
+  "RedLINK controller" that turned out to be a cloud client)
 
 ## Methodology, validation, and analysis
 
