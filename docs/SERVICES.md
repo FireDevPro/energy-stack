@@ -482,9 +482,23 @@ HTTP receiver for the Ecowitt GW1200 gateway's "Customized Server" upload. The G
 **Two-stream design (shaded canonical + sun comparator):** the WS90 7-in-1 sits in direct sun on the pergola — its onboard temp/RH (`tempf`/`humidity`) is a sun-exposure comparator, NOT canonical outdoor air temperature for meteorological work. A standalone WN31 on a WH31 channel, mounted in a UV-shielded enclosure on the shaded N/E wall, provides the canonical shaded reading. `ECOWITT_SHADED_CHANNEL` (1–8) tells the parser which channel is the shaded reference; without that env var set, the `outdoor_*` fields are not written — fail-loud rather than silently substituting sun data for shaded data.
 
 **Hardware in this deployment:**
-- GW1200B v1.4.9 (auto-updated from 1.4.7 on 2026-12-05) — gateway, indoor (basement/utility room), Wi-Fi at `192.168.20.141` on the homelab VLAN (MAC `10:20:BA:C4:65:8C`). Source of `tempinf`/`humidityin`/`baromrelin`. Its local web API (`http://192.168.20.141/get_ws_settings`) shows the live upload config without the app.
+- GW1200B v1.4.9 (auto-updated from 1.4.7 on 2026-12-05) — gateway, indoors in the **first-floor office** (moved there from the basement/utility room on 2026-05-25/26), Wi-Fi at `192.168.20.141` on the homelab VLAN (MAC `10:20:BA:C4:65:8C`). Source of `tempinf`/`humidityin`/`baromrelin`. Its local web API (`http://192.168.20.141/get_ws_settings`) shows the live upload config without the app.
 - WS90 — 7-in-1 on pergola, S/E facing. Wind, solar, UV, piezo rain, lightning, AND onboard temp/RH (sun-exposed at `tempf`/`humidity`).
 - WN31 — multi-channel temp/RH on the shaded N/E wall under a UV shield. Dip switches 1–3 set channel 1–8 at the sensor; `ECOWITT_SHADED_CHANNEL` tells the parser which channel is canonical.
+- Indoor WH31-class sensors on channels 2, 3 and 8 (see the table below).
+
+**Sensor locations** (confirmed 2026-12-08). The thermal model's house temperature `house_f` is the mean of `ch2`, `ch3` and the gateway; the basement is kept separate.
+
+| Field prefix | Sensor | Location | Data since |
+|---|---|---|---|
+| `ch1_*` | WN31 | Outdoors, shaded N/E wall, UV shield. **Canonical outdoor temp/RH** | 2026-05 |
+| `ch2_*` | WH31 | 2F hall | 2026-05-22 (moved to current spot 2026-05-25/26) |
+| `ch3_*` | WH31 | 2F south bedroom | 2026-05-22 (moved to current spot 2026-05-25/26) |
+| `ch8_*` | WH31 | Basement. Runs ~3–6°F below the living floors in summer | 2026-07-15 |
+| `indoor_*`, `baro_abs_inhg` | GW1200B onboard | 1F office | 2026-05-11 (in the basement/utility room until 2026-05-25/26) |
+| `ws90_*`, wind/solar/rain/UV | WS90 | Pergola roof, S/E, full sun (sun-exposed comparator, not air temp) | 2026-05 |
+
+Channels 4–7 are unpaired. Pairing a new sensor on one of them produces `ch{N}_*` fields automatically; add it to this table.
 
 **Gateway-side config** (WSView app → Weather Services → Customized): Protocol `Ecowitt`, Server `192.168.20.10`, Path `/data/report/`, Port `8088`, Upload `60 seconds`.
 

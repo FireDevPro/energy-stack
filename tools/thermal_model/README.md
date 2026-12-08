@@ -75,7 +75,7 @@ re-runnable (`--refresh` forces a re-pull). Results are written as JSON to
 - **`comed.prices` carries two `period_type`s** (`5min`, `hourly_avg`). Only `5min` is pulled.
 - **Refoss comes from `energy-longterm` 1-min aggregates.** Six months of raw
   30 s data from three channels is too heavy a query for the Pi.
-- `ch8_temp_f` (≈3.8°F below the house mean, presumed basement) is pulled but
+- `ch8_temp_f` (basement, ≈3.8°F below the house mean; from 2026-07-15) is pulled but
   not used as the target.
 - **Haven (`haven.indoor` `temperature_c`, here `haven_f`) is valid only while
   the blower runs.** The monitor sits in the return duct just before the air
