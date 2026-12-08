@@ -362,12 +362,10 @@ services:
       - loki_data:/loki
       - ./loki/loki-config.yml:/etc/loki/local-config.yaml:ro
     command: -config.file=/etc/loki/local-config.yaml
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:3100/ready | grep -q 'ready'"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
+    # No healthcheck: since 3.4+ the image is distroless (no shell, wget or
+    # curl), so a CMD-SHELL probe can never run and the container would sit at
+    # "unhealthy". Check readiness from the host: curl localhost:3100/ready
+    # (first start after an upgrade can take ~2-3 min).
 
   alloy:
     # Log shipper; replaced promtail (EOL) on 2026-12-08. Reads container logs
@@ -377,7 +375,7 @@ services:
     restart: unless-stopped
     depends_on:
       loki:
-        condition: service_healthy
+        condition: service_started   # loki has no healthcheck; alloy retries pushes
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
