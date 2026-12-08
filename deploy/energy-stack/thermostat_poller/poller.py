@@ -57,6 +57,19 @@ HEALTH_MARKER = Path("/tmp/last_poll_ok")
 # into a ~1-min delay; two consecutive timeouts (~1%) still surface as
 # poll_failed. Not config: operational constant, not an experimental knob.
 RETRY_DELAY_S = 45.0
+# A cycle that still fails (a write while InfluxDB is down, e.g. at boot, when
+# Docker restarts containers without compose's depends_on ordering) is retried
+# after 60 s, doubling per consecutive failure up to the poll interval. A short
+# outage costs ~1 min instead of a whole 10-min reading; a long one never polls
+# TCC faster than once a minute.
+FAILED_CYCLE_RETRY_S = 60.0
+
+
+def next_wait_s(consecutive_failures: int, poll_interval: float) -> float:
+    if consecutive_failures <= 0:
+        return poll_interval
+    return min(FAILED_CYCLE_RETRY_S * 2.0 ** (consecutive_failures - 1), poll_interval)
+
 
 
 def log(level: str, msg: str, **fields: Any) -> None:
@@ -229,6 +242,7 @@ async def main_async(cfg: Config) -> int:
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
 
+    failures = 0
     try:
         while not stop.is_set():
             try:
@@ -249,10 +263,13 @@ async def main_async(cfg: Config) -> int:
                     fan_mode=snap.get("fan_mode"),
                     hold_mode=snap.get("hold_mode"))
                 HEALTH_MARKER.touch()
+                failures = 0
             except Exception as exc:
-                log("error", "poll_failed", error=str(exc), error_type=type(exc).__name__)
+                failures += 1
+                log("error", "poll_failed", error=str(exc), error_type=type(exc).__name__,
+                    retry_in_s=next_wait_s(failures, cfg.poll_interval))
             try:
-                await asyncio.wait_for(stop.wait(), timeout=cfg.poll_interval)
+                await asyncio.wait_for(stop.wait(), timeout=next_wait_s(failures, cfg.poll_interval))
             except asyncio.TimeoutError:
                 pass
     finally:

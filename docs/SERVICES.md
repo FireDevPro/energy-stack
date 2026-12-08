@@ -425,7 +425,7 @@ Override detection (`hvac.overrides`) was **retired at the rev 4 cutover** (July
 - `THERMOSTAT_POLL_INTERVAL` — seconds (default 600)
 - `INFLUXDB_*` — standard
 
-**Healthcheck:** `/tmp/last_poll_ok` marker, `find -mmin -25` (tolerates one missed 10-min cycle; two consecutive misses = unhealthy). A TCC `TimeoutError` (~11% of reads) is retried once in-cycle after 45 s (`poll_retry` log line) before counting as `poll_failed`.
+**Healthcheck:** `/tmp/last_poll_ok` marker, `find -mmin -25` (tolerates one missed 10-min cycle; two consecutive misses = unhealthy). A TCC `TimeoutError` (~11% of reads) is retried once in-cycle after 45 s (`poll_retry` log line) before counting as `poll_failed`. A failed cycle (including a write while InfluxDB is down, e.g. at boot, since Docker's restart ignores compose `depends_on`) is retried after 60 s, doubling per consecutive failure up to the 10-min poll interval; `poll_failed` logs `retry_in_s`.
 
 **Why this exists:** the `hvac-scheduler` snapshots thermostat state only at action moments. That's too sparse for proper time-series correlation against Haven's 5-min cadence. This poller fills the gap.
 
