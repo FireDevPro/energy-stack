@@ -15,6 +15,7 @@ CFG_YAML = (
     "elevated_offset: 1.5\nscarcity_absolute: 29.5\nheat_floor: 18.5\n"
     "humidity_guard: {rh_max_pct: 61, rh_clear_pct: 58}\n"
     "hold_ttl_minutes: 30\nrelease_confirm_buckets: 2\nstale_release_minutes: 30\n"
+    "capacity_protocol: {mode: \"off\"}\n"
 )
 
 

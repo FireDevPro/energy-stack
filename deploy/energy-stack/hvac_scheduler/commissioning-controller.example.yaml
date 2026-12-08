@@ -10,3 +10,12 @@ humidity_guard: {rh_max_pct: 61, rh_clear_pct: 58}   # thermostat-RH hysteresis 
 hold_ttl_minutes: 30     # timed-hold TTL; expiry floors to the quarter-hour slot
 release_confirm_buckets: 2   # consecutive fresh cheap buckets required to release
 stale_release_minutes: 30    # no fresh price while holding -> hard release
+capacity_protocol:         # rev 5 capacity protocol; "off" alone needs no other keys
+  mode: log_only           # "off" | log_only (flag + trace, no device writes) | active
+  season: {start: "06-01", end: "09-30"}   # quoted "MM-DD", inclusive
+  weekdays_only: true
+  forecast_area: COMED     # pjm.load_forecast forecast_area tag
+  threshold_mw: 19000      # flag when the day's forecast peak reaches this
+  issued_by: "18:00"       # quoted "HH:MM": use the latest forecast issued by then, day before
+  precool: {start: "03:00", end: "13:00", cool: 22.5}   # cool hold BELOW the program
+  protect: {start: "15:00", end: "18:00", cool: 26.5}   # warm hold over the capacity hours

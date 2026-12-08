@@ -108,7 +108,8 @@ def make_cfg(tmp_path):
         "humidity_guard: {rh_max_pct: 61, rh_clear_pct: 58}\n"
         "hold_ttl_minutes: 30\n"
         "release_confirm_buckets: 2\n"
-        "stale_release_minutes: 30\n",
+        "stale_release_minutes: 30\n"
+        "capacity_protocol: {mode: \"off\"}\n",
         encoding="utf-8",
     )
     return load_config(str(y), temp_scale_env="C")

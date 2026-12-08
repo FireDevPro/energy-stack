@@ -10,6 +10,7 @@ from influxdb_client import InfluxDBClient  # type: ignore[attr-defined]  # infl
 from influxdb_client.client.write_api import SYNCHRONOUS
 
 from ..tcc_client import TCCClient
+from .capacity import fetch_forecast_rows
 from .config import ConfigError, load_config
 from .device import TccClimateAdapter
 from .loop import ControllerLoop
@@ -24,6 +25,15 @@ class InfluxPriceSource:
     def latest(self, now_utc: datetime) -> tuple[float, datetime, float] | None:
         s = fetch_price(self._api, self._bucket, now_utc)
         return None if s is None else (s.cents, s.bucket_time_utc, s.age_sec)
+
+
+class InfluxCapacitySource:
+    def __init__(self, query_api: Any, bucket: str, area: str, tz_name: str) -> None:
+        from zoneinfo import ZoneInfo
+        self._api, self._bucket, self._area, self._tz = query_api, bucket, area, ZoneInfo(tz_name)
+
+    def forecast_rows(self, day: Any) -> list[tuple[str, float]]:
+        return fetch_forecast_rows(self._api, self._bucket, self._area, day, self._tz)
 
 
 def main() -> int:
@@ -55,6 +65,8 @@ def main() -> int:
             bucket=bucket, unit=cfg.temp_scale, config_id=cfg.config_id,
             tz_name=tz_name),
         mode=mode, tz_name=tz_name, data_dir="/data",
+        capacity_source=InfluxCapacitySource(influx.query_api(), bucket,
+                                              cfg.capacity.forecast_area, tz_name),
     )
     loop.run_forever()   # 60s ticks at second :10; touches /tmp/last_tick_ok
     return 0

@@ -4,19 +4,21 @@ Injection seams (constructor) so the acceptance test drives the real loop:
   price_source.latest(now_utc) -> (cents, bucket_time_utc, age_sec) | None
   climate.snapshot() / .push(cool, heat, until_minutes) / .release()
   telemetry.trace(**kw) / .write_action(**kw) / .write_arm_mode(**kw)
+         / .write_capacity_flag(flag=, mode=)
+  capacity_source.forecast_rows(day) -> [(issued_at_iso, mw), ...]   (rev 5; optional)
 Production wiring (Task 11) adapts the real Influx + TCC clients to these.
 """
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config import ControllerConfig
 from .errors import InfrastructureError
 from .pricing import PriceSample
-from . import tiers
+from . import capacity, tiers
 
 
 def _tick_failure_log(exc: Exception, now_utc: datetime) -> dict[str, Any]:
@@ -65,7 +67,8 @@ def _tick_warn(msg: str, exc: Exception) -> None:
 
 class ControllerLoop:
     def __init__(self, *, cfg: ControllerConfig, price_source: Any, climate: Any,
-                 telemetry: Any, mode: str, tz_name: str, data_dir: str) -> None:
+                 telemetry: Any, mode: str, tz_name: str, data_dir: str,
+                 capacity_source: Any = None) -> None:
         if mode not in ("shadow", "production"):
             raise ValueError(f"SCHEDULER_MODE must be shadow|production, got {mode!r}")
         self.cfg = cfg
@@ -78,6 +81,8 @@ class ControllerLoop:
         self.tier_state = tiers.TierState()
         self.humidity_blocked = False              # RH hysteresis (Task 11)
         self._last_arm_write: datetime | None = None  # arm-mode throttle (Task 11)
+        self.capacity_source = capacity_source
+        self._cap_flags: dict[date, capacity.CapacityFlag] = {}
 
     async def tick(self, now_utc: datetime) -> None:
         tick_id = uuid.uuid4().hex
@@ -97,6 +102,9 @@ class ControllerLoop:
         self.tier_state, reason = tiers.evaluate_tier(
             self.tier_state, sample, self.cfg, now_utc)
 
+        cap_cool, cap_phase, cap_flag = self._capacity_now(now_utc)
+        protocol = cap_cool if self.cfg.capacity.mode == capacity.ACTIVE else None
+
         self.telemetry.trace(
             tick_id=tick_id,
             scheduler_mode=self.mode,
@@ -106,6 +114,10 @@ class ControllerLoop:
             new_tier=self.tier_state.tier,
             reason_code=reason,
             config_id=self.cfg.config_id,
+            capacity_mode=self.cfg.capacity.mode,
+            capacity_flag=(cap_flag.flagged if cap_flag else None),
+            capacity_phase=cap_phase,
+            capacity_cool=cap_cool,
         )
 
         # Liveness beacon BEFORE any device I/O (spec §Telemetry). A device-read
@@ -121,7 +133,8 @@ class ControllerLoop:
         from . import holds
         own = load_record(self.data_dir)
 
-        needs_device = self.tier_state.tier != tiers.NORMAL or own is not None
+        needs_device = (self.tier_state.tier != tiers.NORMAL or own is not None
+                        or protocol is not None)
         if needs_device:
             try:
                 snap = await self.climate.snapshot()
@@ -148,7 +161,8 @@ class ControllerLoop:
             now_local = now_utc.astimezone(self.tz)
             kind, cool, until, dreason = holds.decide(
                 self.tier_state.tier, snap, own, self.cfg,
-                now_utc, now_local, self.humidity_blocked)
+                now_utc, now_local, self.humidity_blocked,
+                protocol=protocol, protocol_phase=cap_phase)
             if kind == "push":
                 assert cool is not None and until is not None  # decide() contract; narrows for mypy
                 applied, _err = await self._apply_push(cool, until)
@@ -158,7 +172,8 @@ class ControllerLoop:
                         value=cool, until_minutes=until,
                         expiry_utc=self._slot_to_utc(until, now_local).isoformat()))
                 self.telemetry.write_action(
-                    tier=self.tier_state.tier, action_label="SPIKE",
+                    tier=self.tier_state.tier,
+                    action_label=("CAPACITY" if protocol is not None and cool == protocol else "SPIKE"),
                     dry_run=(self.mode == "shadow"), commanded_cool=cool,
                     commanded_heat=self.cfg.heat_floor,
                     schedule_cool=snap.schedule_cool or 0.0, applied=applied,
@@ -191,6 +206,42 @@ class ControllerLoop:
                 baseline_cool=(snap.schedule_cool if snap and snap.schedule_cool else 0.0),
                 commanded_cool=overlay_commanded,
                 triggered_at_utc=now_utc.isoformat())
+
+    def _capacity_now(self, now_utc: datetime) -> tuple[float | None, str, capacity.CapacityFlag | None]:
+        """Rev 5: today's flag and the protocol setpoint for now. Also derives
+        tomorrow's flag once its forecast cutoff has passed, so the flag row
+        (and the notifier's day-before notice) lands the evening before."""
+        cap = self.cfg.capacity
+        if cap.mode == capacity.OFF or self.capacity_source is None:
+            return None, "", None
+        now_local = now_utc.astimezone(self.tz)
+        flag = self._capacity_flag(now_local.date())
+        tomorrow = now_local.date() + timedelta(days=1)
+        if tomorrow not in self._cap_flags and now_utc >= capacity.cutoff_utc(cap, tomorrow, self.tz):
+            self._capacity_flag(tomorrow)
+        cool, phase = capacity.protocol_setpoint(cap, flag, now_local)
+        return cool, phase, flag
+
+    def _capacity_flag(self, day: date) -> capacity.CapacityFlag | None:
+        if day in self._cap_flags:
+            return self._cap_flags[day]
+        cap = self.cfg.capacity
+        rows: list[tuple[str, float]] = []
+        if capacity.needs_forecast(cap, day):
+            try:
+                rows = self.capacity_source.forecast_rows(day)
+            except Exception as exc:   # no flag this tick; retried next tick
+                _tick_warn("capacity_forecast_read_failed", exc)
+                return None
+        flag = capacity.evaluate_flag(cap, day, rows, self.tz)
+        self._cap_flags = {d: f for d, f in self._cap_flags.items() if d >= day - timedelta(days=2)}
+        self._cap_flags[day] = flag
+        if capacity.needs_forecast(cap, day):
+            try:
+                self.telemetry.write_capacity_flag(flag=flag, mode=cap.mode)
+            except Exception as exc:   # monitoring must never fail the control cycle
+                _tick_warn("capacity_flag_write_failed", exc)
+        return flag
 
     async def _apply_push(self, cool: float, until: int) -> tuple[bool, str]:
         # Shadow returns before touching the device: there is no attempt to

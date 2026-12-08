@@ -1,5 +1,6 @@
 """Rev 4 hold math — pure functions, no I/O. Spec: rev 4 §Reactive core
-(setpoint rule, precondition, hold lifecycle rules 1-4), §Safety #3, §Manual holds.
+(setpoint rule, precondition, hold lifecycle rules 1-4), §Safety #3, §Manual holds;
+rev 5 §Capacity protocol (``protocol`` argument to ``decide``).
 """
 from __future__ import annotations
 
@@ -43,10 +44,17 @@ def _matches_own(own: Any, snap: Any) -> bool:
 
 def decide(tier: str, snap: Any, own: Any, cfg: ControllerConfig,
            now_utc: datetime, now_local: datetime,
-           humidity_blocked: bool) -> tuple[str, float | None, int | None, str]:
+           humidity_blocked: bool, protocol: float | None = None,
+           protocol_phase: str = "") -> tuple[str, float | None, int | None, str]:
     """-> (kind, cool_target, until_minutes, reason). kind: none|push|release.
     snap/own are Any by design: holds.py is pure logic and must not import
-    device.py/ownhold.py (duck-typed fields documented in the plan)."""
+    device.py/ownhold.py (duck-typed fields documented in the plan).
+
+    ``protocol`` is the capacity protocol's cool setpoint for this moment (rev
+    5), or None. None runs the rev 4 logic unchanged."""
+    if protocol is not None:
+        return _decide_with_protocol(tier, snap, own, cfg, now_utc, now_local,
+                                     humidity_blocked, protocol, protocol_phase)
     none = ("none", None, None, "")
 
     # Normal tier, matching own record (rev 4.1 §Hold lifecycle rule 4):
@@ -97,3 +105,47 @@ def decide(tier: str, snap: Any, own: Any, cfg: ControllerConfig,
     if humidity_blocked:
         return ("none", None, None, "REV4_HUMIDITY_BLOCKED_ENGAGE")
     return ("push", target, until, "REV4_ENGAGED")
+
+
+def _decide_with_protocol(tier: str, snap: Any, own: Any, cfg: ControllerConfig,
+                          now_utc: datetime, now_local: datetime,
+                          humidity_blocked: bool, protocol: float,
+                          phase: str) -> tuple[str, float | None, int | None, str]:
+    """Rev 5 §Capacity protocol. The protocol setpoint replaces the program as
+    the baseline the price tiers offset from, so a spike still goes warmer on
+    top of it. The bounded exception to warm-only: the precool phase may hold
+    BELOW the program.
+
+    Humidity gates only the price warmth: under the gate the protocol setpoint
+    stands (releasing a protect hold would put cooling back into the capacity
+    hours; a precool hold is cooling, which dries the air)."""
+    none = ("none", None, None, "")
+    capacity_reason = f"REV4_CAPACITY_{phase.upper()}" if phase else "REV4_CAPACITY"
+    price = compute_target(tier, protocol, cfg)
+    if price is not None and humidity_blocked:
+        price = None
+    target = price if price is not None else protocol
+    engage_reason = "REV4_ENGAGED_ON_CAPACITY" if price is not None else capacity_reason
+    until = hold_until_minutes(now_local, cfg.hold_ttl_minutes)
+
+    owned = _matches_own(own, snap)
+    if price is None and snap.schedule_cool is not None and protocol == snap.schedule_cool:
+        # The program already sits at the protocol value: nothing to hold.
+        if owned:
+            return ("release", None, None, "REV4_CAPACITY_AT_PROGRAM_RELEASE")
+        return none
+
+    if owned:
+        if target != own.value:
+            return ("push", target, until, "REV4_CORRECTED")
+        expiry = datetime.fromisoformat(own.expiry_utc)
+        if (expiry - now_utc).total_seconds() <= REFRESH_MARGIN_SEC:
+            return ("push", target, until, "REV4_EXTENDED")
+        return none
+
+    if snap.hold_active:  # a manual hold: only ever overridden warmward
+        if target > snap.cool_setpoint:
+            return ("push", target, until, "REV4_ENGAGED_OVER_MANUAL")
+        return ("none", None, None, "REV4_MANUAL_HOLD_RESPECTED")
+
+    return ("push", target, until, engage_reason)
