@@ -19,7 +19,7 @@ ComfortNet sniffs the CT-485 communicating bus between the Amana CTK04AE thermos
 
 - Furnace firing rate at high resolution (modulation %, not just stage 1/2)
 - Blower CFM
-- Supply / return air temperatures
+- Supply / return air temperatures: **not available on this system** (found 2026-11-19; see use case 3)
 - Demand vs. actual percentages (heat, cool, fan, humidify, dehumidify)
 - IFC fault history with descriptive labels (`B3 MOTOR LIMITS`, etc.)
 - Currently-selected dealer settings
@@ -59,6 +59,8 @@ Examples:
 
 ### 3. Efficiency and maintenance trends
 
+**Blocked (2026-11-19): this furnace reports no supply or return temperature.** A replay of the Pi's raw captures (all of Nov 13 and 15, plus the first hour of every day since May 5) showed the thermostat polling the furnace for sensor data about every 30 s and the furnace answering `0x87` with an empty payload. Nothing was being dropped by the pipeline. The return half exists elsewhere: the HAVEN monitor in the return duct gives return-air temperature while the blower runs ([SERVICES.md#haven-ingest](SERVICES.md#haven-ingest)). Supply air has no sensor. The rest of this section describes the use case as first planned.
+
 `(supply_temp - return_temp) / firing_rate %` is an instantaneous "BTUs delivered per BTU burned" proxy. Baseline drifts indicate filter age, coil fouling, blower bearing wear, or ductwork issues.
 
 What you'd see:
@@ -68,7 +70,7 @@ What you'd see:
 - ΔT spike at unchanged firing rate = blower CFM dropped (motor failing)
 - ΔT mid-band at HT ADJ=Plus (+10%) = over-aired in heating, dial back to HT ADJ=Normal
 
-**Required fields**: supply temp (`0x87` from furnace), return temp (`0x87` from furnace), `hd_act` %, blower CFM.
+**Required fields**: supply temp and return temp (planned from furnace `0x87`; neither is sent, see the note above), `hd_act` %, blower CFM.
 
 **Cadence**: per-frame for live; downsample to 1-minute for trend storage. (See "InfluxDB downsampling" in PROJECT.md follow-ups.)
 
@@ -101,7 +103,7 @@ These came up and got rejected:
 | `cl_dem`, `cl_act` | furnace `0x82` (and AC `0x82` `db_len=9` once decoded) | Modulation-aware sched, attribution |
 | `fan_dem`, `fan_act` | furnace `0x82` byte 5 / 17 | Attribution, efficiency trends |
 | Blower CFM | furnace `0x82` bytes 13-14 (u16 LE) | Attribution, efficiency trends |
-| Supply / return temp | furnace `0x87` `tag∈{0,1} db_len=2` (16-bit packed °F) | Efficiency trends |
+| Supply / return temp | furnace `0x87` `tag∈{0,1} db_len=2` (16-bit packed °F). **Not sent by this furnace:** its `0x87` replies are empty (2026-11-19) | Efficiency trends (blocked) |
 | Outdoor temp | AC `0x87` `tag=0 db_len=2` | Equipment-state context only (not ambient) |
 | Stage | derived from demand / actual transitions | Attribution, fault events |
 | Fault bytes | furnace `0x82` bytes 0 / 1 | Fault events |

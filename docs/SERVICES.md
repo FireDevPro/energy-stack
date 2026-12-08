@@ -78,7 +78,7 @@ Single-node InfluxDB 2.7. Bootstraps org/bucket/admin user **only on first run**
 | `hvac.heartbeat` | hvac-scheduler-watchdog | field `controller_alive` (only `false` is ever written — no-news-is-good-news; absence of recent rows says nothing about liveness, the canonical signal is recent `hvac.arm_mode`) |
 | `hvac.thermostat` | thermostat-poller | continuous 10-min thermostat state |
 | `ecowitt.weather` | ecowitt-ingest | tag `gateway` (GW1200 PASSKEY). Field families: **canonical analysis source per spec §6** is `ch1_temp_f` / `ch1_rh_pct` / `ch1_dewpoint_f` (the paired WN31 channel; ch1 is the shaded N/E-wall sensor by Chris's wiring). Gateway also writes a descriptive alias `outdoor_temp_f` / `outdoor_rh_pct` / `outdoor_dewpoint_f` mirroring the configured shaded channel when `ECOWITT_SHADED_CHANNEL` is set — descriptive only, NOT consumed by the analysis weather vector. WS90 sun-exposed comparator + wind/solar/UV/rain (`ws90_temp_f`/`rh_pct`/`dewpoint_f`, `wind_mph`, `solar_wm2`, `rain_*_in`, etc.); GW1200 internal (`indoor_temp_f`, `indoor_rh_pct`, `baro_abs_inhg`, `pressure_inhg`). Plus `ch{N}_temp_f`/`rh_pct`/`dewpoint_f` for any other paired WH31 channels. |
-| `haven.indoor` | haven-ingest | tagged `device_id`; temp/RH/tVOC continuous, PM2.5/airflow CFM flow-dependent |
+| `haven.indoor` | haven-ingest | tagged `device_id`; a return-duct sensor, so its readings describe house air only while the blower runs (see [haven-ingest](#haven-ingest)) |
 | `haven.outdoor` | — | tagged `station_id`; HAVEN cloud outdoor station; not written since 2026-11-18 (history only) |
 | `comed.bill` | `parse_comed_bill.py` (manual) | one point per bill |
 | `comed.bill_lineitems` | `parse_comed_bill.py` (manual) | full GL breakdown |
@@ -458,9 +458,18 @@ Local → `haven.indoor` mapping (checked against simultaneous cloud and local r
 
 **Healthcheck:** `/tmp/last_poll_ok` marker.
 
-**Crucial flow-dependent insight:** the sparse `airflow_cfm` and `pm25_ugm3` rows aren't a defect — they're **only populated when the blower is moving air past the duct sensor**. This means:
-- Non-null `airflow_cfm` rows = blower runtime ground truth (cross-validate against Refoss `em:9` furnace blower power)
-- Non-null `airflow_cfm` value = real measured CFM at that moment, useful for delivered-BTU calc when paired with future supply-air temp instrumentation
+**Where the monitor sits, and what that means for every field.** The monitor is inside the return duct, just before the air handler. Its readings describe house air only while the blower is pulling air past it. Every field is written on every poll whether or not air is moving, so each query has to gate on blower state itself. Checked 2026-11-20:
+- **Gate on** `hvac.comfortnet` `blower_cfm > 0`, the furnace's own figure. Haven's `airflow != 0` agrees with it in 98% of 5-minute slots (Jun 1 – Jul 20, 2026) and works as a fallback. Refoss `em:9` (furnace blower power) is a third check.
+- **Temperature** with the blower off is the air standing in the duct, on average 3.4°F below the room sensors. It reaches return-air temperature about 10 minutes after a blower start and sinks ~2°F in the 20–30 minutes after a stop. Figures by mode are in [THERMAL_MODEL_2026-11.md](THERMAL_MODEL_2026-11.md#data-what-changed-since-june). RH and tVOC were not checked; the same placement applies to them.
+- **PM** (`pm_mc`) reads exactly 0 with the blower off. A zero means no flow, not clean air.
+- **`airflow` is an air speed, not CFM.** The local API reports signed m/s (`airflow_mps`, negative in this installation). The HAVEN app turns speed into CFM using the duct size entered at setup; the local `/sensors`, `/info` and `/status` responses carry neither that CFM nor the duct size. Since 2026-07-20 the live speed tracks ComfortNet `blower_cfm` closely in steady 5-minute slots: 1.01 m/s at 550 CFM, 2.50 at 1,100, 3.94 at 1,540 and 4.89 at 1,810 (sd 0.05–0.13 m/s). The relation is linear but not proportional (about 2.95 m/s per 1,000 CFM, less 0.62), so no single duct area matches the furnace's figure at every speed.
+- **Converting to CFM.** The return duct at the monitor is 24×12 in rigid metal (2.0 ft², per Chris 2026-11-20), so CFM ≈ |m/s| × 393.7. On that basis the Haven reads 398 CFM at the furnace's 550 (−28%), 824 at 910 (−9%), 984 at 1,100 (−11%), 1,551 at 1,540 (+1%) and 1,925 at 1,810 (+6%). The two agree within about 10% from 910 CFM up and diverge at the 550 CFM circulation speed. Which one is off at low speed is not known: the Haven is a single-point speed reading, and the furnace's CFM is its own estimate, not a measurement.
+- **Two traps in the `airflow` history before 2026-11-18.**
+  - **Backfilled blocks are not speeds.** The cloud poller backfilled 7 days from a different endpoint (`telemetry_range`) at every restart. In those blocks `airflow` is a flat ~150 (sometimes 300) whenever air is moving, at any blower speed. That is an on/off value. About half the non-zero cloud-era rows are of this kind. They are positive; live speeds are negative.
+  - **Scale step in the live speeds.** On Jun 24–26 they are about 3.6 times smaller for the same CFM than from Jul 19 on (1.10 vs 3.94 m/s at 1,540 CFM). The cause is not known.
+- **Blower coverage:** about 40% of the time in May–June 2026; essentially continuous since 2026-07-20. Readings since then are valid around the clock.
+
+An earlier version of this section described sparse `airflow_cfm` and `pm25_ugm3` rows that were only populated under flow. Those were the CSV-export field names. The fields are `airflow` and `pm_mc`, and they are never null.
 
 ---
 

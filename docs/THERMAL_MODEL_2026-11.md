@@ -96,9 +96,37 @@ experiment is still the authoritative cost test. Code: [`tools/thermal_model/`](
 The Ecowitt room sensors were what was needed: they have been logging at 0.1°C
 all along. Model target `house_f` is the mean of ch2 (2F hall), ch3 (2F south
 bedroom) and the gateway (1F office). ch8 (presumed basement, 3.8°F cooler)
-and Haven return air (too noisy, sd 2°F) are not used as the target. Data traps
-(thermostat °C in `*_f` fields since the TCC cutover; the `indoor_temp_f` name
-collision) are listed in the tool README.
+is not used as the target. Data traps (thermostat °C in `*_f` fields since the
+TCC cutover; the `indoor_temp_f` name collision) are listed in the tool README.
+
+**Haven is not the target either, but not for the reason first given here.**
+The HAVEN monitor sits inside the return duct, just before the air handler. It
+reads return air only while the blower is pulling air past it. With the blower
+off it reads the air standing in the duct. An earlier version of this doc
+dismissed it as "too noisy, sd 2°F". That figure mixed the two states. Split
+by blower state (checked 2026-11-20 on the same season data; blower state from
+ComfortNet `blower_cfm`):
+
+| Blower | Hours | Haven − room mean | sd |
+|---|---|---|---|
+| All samples, ungated | 3,673 | −0.4°F | 2.0°F |
+| Off | 519 | −3.4°F | 1.4°F |
+| Running ≥45 min, cooling | 937 | −1.6°F | 1.2°F |
+| Running ≥45 min, fan only | 2,056 | +1.0°F | 1.0°F |
+| Running ≥45 min, heating | 39 | +2.0°F | 1.4°F |
+
+For scale, the wall thermostat is −0.4°F, sd 0.8°F against the same rooms.
+
+- **Settling:** the reading reaches return-air temperature about 10 minutes
+  after a blower start. After a stop it sinks ~2°F over 20–30 minutes.
+- **The offset is not constant.** It depends on mode, and it moved over the
+  season (cooling: −2.2°F before August, −0.9°F after).
+- **Coverage:** the blower ran ~40% of the time in May–June, so Haven could
+  not have covered the HVAC-off coasting windows this fit relies on. It has
+  run essentially continuously since Jul 20, so the reading has been valid
+  around the clock from then on.
+- Haven has not been tried as a model target. Any use of it must be gated on
+  the blower.
 
 The EAGLE outage and the PJM login issue do not affect this work. HVAC power
 comes from the Refoss CTs and ComfortNet.
@@ -905,6 +933,11 @@ retry-next-tick absorb the flakiness.
 doc exactly (2026-11-19, data through 2026-11-19 18:00 UTC; DTOD rates from
 the Jun–Oct 2026 bills, encoded in `counterfactual.DTOD_PERIODS`).
 
+One exception: the Haven blower-state table in
+[Data](#data-what-changed-since-june) is a one-off check from 2026-11-20, not
+a tool command. The table uses the cached 15-minute season frame. The settling
+times use a separate 5-minute pull for Jun 1 – Jul 20.
+
 ## Limits
 
 - One summer, one house. Internal gains are a constant (no occupancy or
@@ -948,6 +981,8 @@ In priority order:
 5. **Weather-dependent thermostat offset:** model the thermostat room
    separately on hot afternoons. This is the cheapest fix for half the peak miss.
 6. **Winter refit** from mid-December, with the south-vertical solar term.
+   Try blower-gated Haven return air as a second target: the blower now runs
+   continuously, so it is a whole-house reading around the clock.
 7. **Day-ahead planner:** if pursued, it is an Arm B design question for the
    2027 experiment, not a mid-season change.
 8. Keep the 2027 A/B as the authoritative cost comparison. Hold off on
