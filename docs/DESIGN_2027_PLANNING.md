@@ -95,8 +95,25 @@ covers.
   Hold hours track heat (r = 0.65 with the previous day's degree-days), so
   part of this may be heat-wave persistence rather than the hold itself.
   Single-arm data can't separate the two; 2027 will.
-- Reading: carryover is real, lasts about **one day**, and is undetectable
-  after two. So the documented 48 h washout is adequate, and two weeks are not
+- **Per floor, overnight (00:00–06:00), Jul 6 – Sep 30.** Controls: tonight's
+  outdoor temperature plus the previous two days' degree-days and solar. Units
+  are per hold-hour.
+
+  | Measure | 1 night later (SE) | 2 nights later (SE) |
+  |---|---|---|
+  | Overnight HVAC kWh | **+1.63 (0.33)** | −0.41 (0.38) |
+  | 2F hall °F | +0.17 (0.08) | +0.16 (0.09) |
+  | 1F office °F | +0.07 (0.11) | +0.19 (0.13) |
+  | Basement (`ch8`, from Jul 15) °F | −0.03 (0.09) | +0.20 (0.11) |
+
+  - **Energy:** the AC works off stored heat during the first night and is
+    back to normal by the second. A typical 2.3 h hold day costs about 3.8 kWh
+    extra that night, at cheap overnight prices.
+  - **Temperature:** it may linger a second night, about 0.2°F per hold-hour,
+    with the basement lagging. This is near the noise floor, because
+    back-to-back hold days make the two lags hard to separate.
+- Reading: carryover is real. **For cost it lasts one night.** House
+  temperature, especially the basement, may lag a further day. So the documented 48 h washout is adequate, and two weeks are not
   needed *for washout*.
 
 ### 3. Power and precision (season totals, weather-adjusted e2, one season)
@@ -133,8 +150,9 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
 1. **Arm A program:** decide first, because it halves or doubles the expected
    effect. Then freeze the program and the controller config.
 2. **Block length: 7-day blocks** switching Monday 00:00 CT. Primary analysis
-   excludes **1 washout day**; a pre-registered sensitivity analysis excludes
-   2. The data supports a 1-day washout, and the 2-day version guards against
+   excludes **1 washout day** for cost and energy outcomes, and **2** for
+   temperature and comfort outcomes, given the basement and second-night signal.
+   A pre-registered sensitivity analysis excludes 2 days for every outcome. The data supports a 1-day washout, and the 2-day version guards against
    carryover too small to detect. The CI is about 25% tighter than 14-day
    blocks.
    - Keeping 14-day blocks is defensible, but it costs precision and buys
