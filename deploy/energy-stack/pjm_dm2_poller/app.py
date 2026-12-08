@@ -78,6 +78,7 @@ import math
 import os
 import signal
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -405,7 +406,14 @@ def build_inst_load_points(items: list[dict[str, Any]]) -> list[Point]:
 
 def build_metered_load_points(items: list[dict[str, Any]]) -> list[Point]:
     """Convert hrl_load_metered items to `pjm.metered_load` points.
-    One point per hour; tagged by zone (`CE` for ComEd) and is_verified."""
+
+    One point per hour, tagged by zone (`CE` for ComEd) and load_area.
+    ``is_verified`` is a FIELD, not a tag: as a tag it was part of the series
+    key, so when PJM re-served an hour with a different verification flag
+    Influx kept both rows as parallel series instead of replacing the old one
+    (2026-12-08: 448 orphaned zone=RTO hours). As a field, the latest fetch of
+    an hour overwrites the earlier one.
+    """
     out: list[Point] = []
     for it in items:
         ts_utc = _parse_ept(it["datetime_beginning_ept"]).astimezone(timezone.utc)
@@ -413,12 +421,70 @@ def build_metered_load_points(items: list[dict[str, Any]]) -> list[Point]:
             Point("pjm.metered_load")  # type: ignore[no-untyped-call]  # influxdb_client stubs not annotated
             .tag("zone", it.get("zone", "") or "")
             .tag("load_area", it.get("load_area", "") or "")
-            .tag("is_verified", str(bool(it.get("is_verified"))).lower())
             .field("mw", float(it.get("mw") or 0.0))
+            .field("is_verified", bool(it.get("is_verified")))
             .time(ts_utc)
         )
         out.append(p)
     return out
+
+
+# Plausible hourly metered load (MW) per requested zone; the same bounds as
+# scripts/scrape_pjm_5cp_pdf.py. Found 2026-12-08: PJM briefly served "verified"
+# zone=RTO rows of 2.9-39.7 GW (real RTO load is ~70-165 GW) on 19 days between
+# June and October, later withdrawn on PJM's side. Nothing range-checked them.
+METERED_LOAD_MW_RANGE: dict[str, tuple[float, float]] = {
+    COMED_METERED_ZONE: (5_000.0, 30_000.0),
+    RTO_METERED_ZONE: (50_000.0, 250_000.0),
+}
+
+
+class ImplausibleRowsError(Exception):
+    """A feed response had rows that failed validation.
+
+    ``points`` holds the Points built from the rows that passed. ``poll_once``
+    writes them, then records the feed attempt as failed in
+    ``pjm.feed_status`` so telegram-notifier's failure check alerts.
+    """
+
+    def __init__(self, message: str, points: list[Point]) -> None:
+        super().__init__(message)
+        self.points = points
+
+
+def validate_metered_load_items(
+    items: list[dict[str, Any]], zone: str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Split ``hrl_load_metered`` rows into (kept, problems).
+
+    Rejected: a ``mw`` that is missing, non-numeric or outside
+    ``METERED_LOAD_MW_RANGE[zone]``; a ``zone`` other than the one requested.
+    An hour that still has more than one row after that is dropped entirely:
+    there is no way to tell which row is right, and the next poll's 5-day
+    lookback re-fetches it.
+    """
+    lo, hi = METERED_LOAD_MW_RANGE.get(zone, (float("-inf"), float("inf")))
+    problems: list[str] = []
+    passed: list[dict[str, Any]] = []
+    for it in items:
+        hour = it.get("datetime_beginning_ept")
+        row_zone = it.get("zone") or zone
+        try:
+            mw = float(it["mw"])
+        except (KeyError, TypeError, ValueError):
+            problems.append(f"{hour} mw={it.get('mw')!r}")
+            continue
+        if row_zone != zone:
+            problems.append(f"{hour} zone={row_zone!r}")
+        elif not lo <= mw <= hi:
+            problems.append(f"{hour} mw={mw:.0f} outside {lo:.0f}-{hi:.0f}")
+        else:
+            passed.append(it)
+    per_hour = Counter(str(it.get("datetime_beginning_ept")) for it in passed)
+    duplicated = {h for h, n in per_hour.items() if n > 1}
+    problems += [f"{h} x{per_hour[h]} rows" for h in sorted(duplicated)]
+    kept = [it for it in passed if str(it.get("datetime_beginning_ept")) not in duplicated]
+    return kept, problems
 
 
 def build_peak_forecast_points(items: list[dict[str, Any]]) -> list[Point]:
@@ -664,7 +730,17 @@ async def _fetch_metered_load_recent_for_zone(
     )
     if zone == RTO_METERED_ZONE:
         _check_rto_metered_load_rows_per_hour(items)
-    return build_metered_load_points(items)
+    kept, problems = validate_metered_load_items(items, zone)
+    points = build_metered_load_points(kept)
+    if problems:
+        rejected = len(items) - len(kept)
+        log("warn", "metered_load_rows_rejected", zone=zone,
+            rejected=rejected, total=len(items), sample=problems[:5])
+        raise ImplausibleRowsError(
+            f"zone={zone}: rejected {rejected} of {len(items)} rows; e.g. {problems[0]}",
+            points,
+        )
+    return points
 
 
 async def fetch_metered_load_recent(client: PJMClient, cfg: Config, now_local: datetime) -> list[Point]:
@@ -877,6 +953,18 @@ async def poll_once(client: PJMClient, write_api: Any, cfg: Config) -> None:
             fired.append(feed_name)
             _write_feed_status(write_api, cfg, feed_name,
                                success=True, points=n_points)
+        except ImplausibleRowsError as exc:
+            # Keep the rows that passed validation; report the feed as failed
+            # so the notifier's pjm.feed_status failure check alerts.
+            if exc.points:
+                write_api.write(bucket=cfg.influx_bucket, record=exc.points)
+            log("error", "feed_failed", feed=feed_name, points=len(exc.points),
+                error=str(exc), error_type=type(exc).__name__)
+            failed.append(feed_name)
+            _write_feed_status(write_api, cfg, feed_name, success=False,
+                               points=len(exc.points),
+                               error_type=type(exc).__name__,
+                               error_msg=str(exc))
         except Exception as exc:
             log("error", "feed_failed", feed=feed_name,
                 error=str(exc), error_type=type(exc).__name__)
