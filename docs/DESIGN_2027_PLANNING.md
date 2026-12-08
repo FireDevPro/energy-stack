@@ -1,0 +1,167 @@
+---
+date: 2026-12-08
+owner: chris
+status: draft (planning input for the 2027 OSF pre-registration)
+role-label: analysis
+---
+
+# 2027 A/B design planning: effect size, washout, power
+
+Input for the 2027 OSF pre-registration. It checks the documented design (14-day
+A/B alternating blocks, 48 h washout; see [`PROJECT.md`](PROJECT.md) and
+`arm_calendar.py`) against what the 2026 season can tell us.
+
+**There was no A/B run in 2026.** The comparison was deferred to 2027 so the
+project could be set up properly. 2026 cooling data is therefore Arm B only (the
+spike controller ran from 2026-07-06), plus program-only weeks before that.
+Nothing here is an observed A-vs-B effect. That suits a pre-registration: the
+design is planned from simulation and from single-arm data, before any
+comparison data exists.
+
+Reproduce: `python -m tools.thermal_model design` (code:
+[`tools/thermal_model/design2027.py`](../tools/thermal_model/design2027.py);
+full output in `.data/results/design2027.json`).
+
+## Method
+
+- **Both arms simulated on identical 2026 weather and prices (Jun 1 – Sep 30).**
+  The tools are the 1R1C house model (τ 48 h) and the rev 4.1 controller
+  emulator. On Jul 6 – Sep 30 the emulator matches the real hold log at 97%
+  recall and precision.
+  - Arm A = thermostat program.
+  - Arm B = same program + spike controller.
+  - Outcome = HVAC $ (ComEd supply + DTOD delivery).
+- **Real-world noise added.** Day-to-day noise the model doesn't capture
+  (occupancy, model error) comes from measured HVAC $ minus a replay of the
+  actual setpoint history: SD $0.71/day, lag-1 autocorrelation 0.57. It is
+  resampled in 7-day blocks.
+- **Designs tested on every calendar phase and arm order.**
+  - Blocks of 14, 10 or 7 days, each with a 1- or 2-day washout.
+  - A daily coin flip.
+
+  Each was run with 100–400 noise draws, using two estimators:
+  - **e1:** unadjusted mean of B blocks minus mean of A blocks.
+  - **e2:** weather-adjusted daily regression (arm + degree-days + solar), on
+    washout-excluded days.
+- **Washout checked two ways.**
+  - Model: switch arms at every Monday 00:00 and compare with running the new
+    arm all along.
+  - Measured, Jul 6 – Sep 30: regress daily HVAC kWh on today's and previous
+    days' hold hours, controlling for today's and previous days' weather.
+
+Season totals below are for Jun 1 – Sep 30 (122 days), the window the 2026 data
+covers.
+
+## Results
+
+### 1. The Arm A program sets the effect size
+
+| Arm A program | A season $ | B season $ | Modelled effect | Comfort cost in B |
+|---|---|---|---|---|
+| Current program (75 / 79°F pm setback) | $340 | $241 | **−$99 (−29%)** | 52 h above 80°F |
+| 3-period 23.0 → 25.5°C | $287 | $236 | **−$51 (−18%)** | 16 h above 80°F |
+
+- Holds happened on **114 of 122 days**; the real 2026 log had 79 of 82
+  measured days. The effect is spread across the season.
+- It is still lumpy: the top 5 days carry 52–62% of it and the top 10 carry
+  71–79%.
+- **The modelled effect is probably optimistic.** The measured data shows a
+  next-day rebound that the model doesn't have (section 2): about 1.3 kWh per
+  hold-hour, or roughly 370 kWh over 2026's 282 hold-hours. At morning and
+  overnight prices that is about **$30–35 a season** the model doesn't
+  subtract. A realistic planning effect is therefore about **−$65** with the
+  current program and **−$20 to −$35** with the 3-period program.
+- Choosing the Arm A program is the biggest single decision for the study.
+  - With the 3-period program, Arm A is the better comfort baseline and the
+    controller's marginal value is smaller.
+  - The pre-registration should fix the Arm A program explicitly.
+
+### 2. Washout: one day is what the data shows; two days is a margin
+
+- **Model:** the temperature difference at a Monday-00:00 switch is at most
+  1.06°F, and it is zero by +48 h at all 34 switches. Carryover cost reaching
+  the analysis window is $0.00 against a median block effect of $1–3. The
+  1R1C model has no thermal-mass node, so it can't show slow mass recharge.
+  The measured check covers that gap.
+- **Measured** (n = 82 days), kWh per hold-hour, with three days of weather:
+
+  | Hold hours on | kWh per hold-hour (SE) |
+  |---|---|
+  | Same day | −0.96 (0.60) |
+  | Previous day | **+1.32 (0.57)** |
+  | Two days before | +0.30 (0.48) |
+
+  Previous-day holds also add about +1.8 kWh to the next morning (00:00–12:00).
+  Hold hours track heat (r = 0.65 with the previous day's degree-days), so
+  part of this may be heat-wave persistence rather than the hold itself.
+  Single-arm data can't separate the two; 2027 will.
+- Reading: carryover is real, lasts about **one day**, and is undetectable
+  after two. So the documented 48 h washout is adequate, and two weeks are not
+  needed *for washout*.
+
+### 3. Power and precision (season totals, weather-adjusted e2, one season)
+
+| Design | Current program: 95% CI ± | power | 3-period: 95% CI ± | power |
+|---|---|---|---|---|
+| 14-day blocks, 2-day washout (**documented plan**) | $89 | 58% | $74 | 27% |
+| 10-day blocks, 2-day washout | $84 | 64% | $68 | 31% |
+| 7-day blocks, 2-day washout | $79 | 68% | $66 | 33% |
+| 7-day blocks, 1-day washout | $66 | 83% | $57 | 42% |
+| Daily coin flip, carryover-adjusted | $98 | 51% | $82 | 23% |
+
+Power = chance of a two-sided p < 0.05 at the modelled effect ($99 or $51).
+The realistic effects are smaller (section 1), so treat these as upper bounds.
+
+- **Two seasons** (2027 + 2028) roughly halve the variance:
+  - current program: 87% (14d/2d) to 98% (7d/1d);
+  - 3-period program: 48% to 70%.
+- **The weather-adjusted estimator matters more than block length.**
+  Unadjusted block means (e1) need about twice the CI width: ±$143 against
+  ±$87 for 14-day blocks with the current program. The covariates must be
+  fixed in the pre-registration.
+- **Shorter blocks help** because weather is autocorrelated over days. More,
+  shorter blocks give more independent A/B contrasts.
+- **The daily coin flip only looks good until carryover is handled.**
+  - Unadjusted, it overstates savings by $15 in the model alone, and real
+    rebound (section 2) would add more.
+  - Adjusting with the previous day's arm (the standard crossover fix)
+    removes the bias, but its CI is then the widest of all.
+  - It also switches the controller 60 times a season.
+
+## Recommendations for the pre-registration
+
+1. **Arm A program:** decide first, because it halves or doubles the expected
+   effect. Then freeze the program and the controller config.
+2. **Block length: 7-day blocks** switching Monday 00:00 CT. Primary analysis
+   excludes **1 washout day**; a pre-registered sensitivity analysis excludes
+   2. The data supports a 1-day washout, and the 2-day version guards against
+   carryover too small to detect. The CI is about 25% tighter than 14-day
+   blocks.
+   - Keeping 14-day blocks is defensible, but it costs precision and buys
+     nothing on washout.
+3. **Primary estimator: weather-adjusted daily regression** (arm + degree-days
+   above 65°F + daily solar), with the covariates and their sources fixed in
+   advance, CIs from a block bootstrap, and unadjusted block means reported as
+   secondary.
+4. **Frame it as estimation, not a pass/fail test.** This was already the
+   archived design's stance. Expected one-season 95% CI: about ±$60–90 for the
+   current program, ±$55–75 for the 3-period.
+   - If the 3-period program is Arm A, plan for **two seasons** or accept a CI
+     wider than the likely effect.
+5. **Calendar:** first arm Mon 2027-05-31.
+   - Jun – Sep holds about 17–18 weekly blocks.
+   - Running into October adds little, since the controller rarely acts.
+
+## Caveats
+
+- **One season.** Weather, price spikes and hold frequency are 2026's. 2026
+  had holds almost every day; a calmer price year means a smaller effect and
+  less power.
+- **Model.** 1R1C, with the $ replay running ~8% low (see
+  [`THERMAL_MODEL_2026-11.md`](THERMAL_MODEL_2026-11.md)). The rebound
+  isn't modelled, so the effect is optimistic.
+- **Measured carryover** is observational (single arm) and partly confounded
+  with heat persistence.
+- **Scope.** The emulator assumes every push succeeds and every price is fresh.
+  Manual holds aren't modelled. Capacity (5CP/PLC) dollars aren't included;
+  they are a separate outcome.
