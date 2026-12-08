@@ -28,6 +28,7 @@ python -m tools.thermal_model costcurve       # cheapest cooling per afternoon c
 python -m tools.thermal_model fourway         # schedule x controller, rev 4.1 controller emulated
 python -m tools.thermal_model pjm             # PJM forecasts: spike predictability, forecast-gated strategies, 5CP
 python -m tools.thermal_model loads           # CT audit + unmonitored baseline by service leg and outdoor temp
+python -m tools.thermal_model design          # 2027 A/B design: effect size, washout (model + measured), power by block length
 tools/thermal_model/breaker_watch.sh          # live per-leg unmonitored load for a breaker test (logs ./breaker_test_<date>.csv)
 ```
 
@@ -52,6 +53,7 @@ re-runnable (`--refresh` forces a re-pull). Results are written as JSON to
 | `pjm_value.py` | Day-ahead/day-of predictors, forecast-triggered strategies (controller on), ComEd 10-hour capacity estimate (5 PJM + 5 ComEd peaks, billing factors), circuit breakdown + EAGLE check, selective capacity protocols |
 | `loads.py` | Refoss CT audit (signs, PF, double counting) and the unmonitored remainder per service leg, by month and night outdoor temperature |
 | `breaker_watch.sh` | Live per-leg unmonitored load (same arithmetic as `loads.py`), logged to CSV, for the breaker test |
+| `design2027.py` | 2027 A/B planning: both arms simulated on 2026 weather/prices, measured next-day carryover, power and CI width for block lengths, washouts, estimators and a daily coin flip. Write-up: [`docs/DESIGN_2027_PLANNING.md`](../../docs/DESIGN_2027_PLANNING.md) |
 | `optimize.py` | LP planner (perfect / day-ahead / hour-of-day price beliefs), re-priced through the simulator; derived fixed programs |
 | `__main__.py` | CLI and the fixed analysis windows |
 

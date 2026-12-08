@@ -6,6 +6,7 @@ import json
 from dataclasses import asdict
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from . import controller_sim as ctl
@@ -342,6 +343,81 @@ def cmd_loads(w: pd.DataFrame) -> None:
                     "by_outdoor_temp": r["by_outdoor_temp"].astype(float).to_dict(orient="index")})
 
 
+def cmd_design(w: pd.DataFrame) -> None:
+    """2027 A/B design planning: effect size, washout (model + measured), power for two designs."""
+    from . import design2027 as dz
+    rng = np.random.default_rng(20270531)
+    p = fit(segments(w, *SEASON), stage1_capacity=0.5, fixed=COOLING_ONLY).params
+    c = dz.context(p, w)
+    cov = dz.covariates(c)
+    resid = dz.residual_noise(c).to_numpy()
+    out: dict[str, Any] = {"noise": {"daily_sd_usd": float(resid.std()), "n_days": len(resid),
+                                     "lag1_autocorr": float(np.corrcoef(resid[:-1], resid[1:])[0, 1])}}
+    print(f"== unmodelled daily noise (measured - replay, de-meaned): SD ${resid.std():.2f}/day, "
+          f"lag-1 r {out['noise']['lag1_autocorr']:.2f}, n={len(resid)}")
+    m = dz.washout_measured(c)
+    out["washout_measured"] = m
+    print(f"\n== measured carryover, {dz.LIVE[0]}..{dz.LIVE[1]} (n={m['n_days']} days, {m['days_with_hold']} with holds)")
+    lg = m["kwh:lags_0_1_2"]
+    print(f"   kwh per hold-hour, lags 0/1/2 with 3 days of weather: {lg['same_day']:+.2f} ({lg['se_same']:.2f}) / "
+          f"{lg['lag1']:+.2f} ({lg['se_lag1']:.2f}) / {lg['lag2']:+.2f} ({lg['se_lag2']:.2f})")
+    print(f"   corr(previous-day hold hours, previous-day degree-days) = {m['corr_hold_prev_vs_cdh_prev']:.2f}")
+    for k in ("kwh:today_weather", "kwh:plus_prev_day_weather", "morning_kwh:today_weather", "morning_kwh:plus_prev_day_weather"):
+        r = m[k]
+        print(f"   {k:34s} per hold-hour the previous day: {r['per_prev_hold_h']:+.2f} kWh (SE {r['se']:.2f}); "
+              f"same-day: {r['per_same_day_hold_h']:+.2f} (SE {r['se_same']:.2f}); mean {r['mean_y']:.1f} kWh/day")
+    for name, prog in dz.ARM_A_PROGRAMS.items():
+        ar = dz.arms(c, prog)
+        eff = dz.effect_summary(ar)
+        wo = dz.washout_model(c, ar)
+        blk = dz.block_design(ar, cov, resid, draws=100, rng=rng)
+        blk7 = dz.block_design(ar, cov, resid, draws=100, rng=rng, block_days=7, washout_days=1)
+        variants = {f"{bd}d/{wd}d": dz.block_design(ar, cov, resid, draws=100, rng=rng, block_days=bd, washout_days=wd)
+                    for bd, wd in ((14, 2), (10, 2), (7, 2), (7, 1))}
+        spk = dz.spike_day_design(c, ar, cov, resid, reps=400, rng=rng)
+        n_days, n_spike = eff["days"], eff["spike_days"]
+        an_days = n_days * (dz.BLOCK_DAYS - dz.WASHOUT_DAYS) / dz.BLOCK_DAYS
+        res: dict[str, Any] = {"effect": eff, "washout_model": wo.to_dict(orient="records")}
+        truth_b = float(blk.truth.mean())
+        for seasons in (1, 2):
+            res[f"blocks_{seasons}s"] = {e: dz.power_table(blk[e], truth_b, n_days, seasons) for e in ("e1", "e2")}
+            res[f"blocks7_{seasons}s"] = {e: dz.power_table(blk7[e], float(blk7.truth.mean()), n_days, seasons)
+                                          for e in ("e1", "e2")}
+            res[f"daily_{seasons}s"] = {e: dz.power_table(spk[e], float(spk.truth.mean()), n_spike, seasons)
+                                        for e in ("e1", "e2", "e3")}
+        res["block_variants_e2"] = {k: {f"{s}s": dz.power_table(v.e2, float(v.truth.mean()), n_days, s) for s in (1, 2)}
+                                    for k, v in variants.items()}
+        res["spike_carryover_bias_usd"] = float((spk.noiseless_e1.mean() - spk.truth.mean()) * n_spike)
+        out[name] = res
+        print(f"\n######## Arm A = {name} ########")
+        print(f"   season {dz.SEASON[0]}..{dz.SEASON[1]}: A ${eff['bill_a_usd']:.0f} vs B ${eff['bill_b_usd']:.0f} -> "
+              f"effect ${eff['effect_usd']:+.0f} ({eff['effect_pct']:+.1f}%), ${eff['effect_per_day_usd']:+.2f}/day "
+              f"vs daily A bill ${eff['daily_bill_a_mean']:.2f} (SD {eff['daily_bill_a_sd']:.2f})")
+        print(f"   {n_spike} days with a hold carry {eff['effect_on_spike_days_pct']:.0f}% of the effect; top 5 days "
+              f"{eff['top5_days_pct']:.0f}%, top 10 {eff['top10_days_pct']:.0f}%; hold {eff['hold_h']:.0f} h; "
+              f"h>80F A {eff['h_above_80_a']:.0f} / B {eff['h_above_80_b']:.0f}")
+        print(f"   washout (model, {len(wo)} switches): |dT| at switch max {wo.dT_at_switch_f.abs().max():.2f}F, "
+              f"at +48h max {wo.dT_48h_f.abs().max():.3f}F; hold in 6h before switch: {int(wo.hold_in_6h_before.sum())}, "
+              f"in 48h: {int(wo.hold_in_48h_before.sum())}")
+        print(f"   carryover $ into washout: max |{wo.carry_washout_usd.abs().max():.2f}|; into analysis window: "
+              f"max |{wo.carry_analysis_usd.abs().max():.3f}| vs block effect median |{wo.block_effect_usd.abs().median():.2f}|")
+        print(f"   season-total $ (analysis ~{an_days:.0f} days for blocks, {n_spike} spike days for coin-flip):")
+        for seasons in (1, 2):
+            for design, ests in (("blocks", ("e1", "e2")), ("blocks7", ("e1", "e2")), ("daily", ("e1", "e2", "e3"))):
+                for e in ests:
+                    t = res[f"{design}_{seasons}s"][e]
+                    print(f"     {seasons} season(s) {design:7s} {e}: effect ${t['effect_usd']:+.0f}, bias ${t['bias_usd']:+.1f}, "
+                          f"SD ${t['sd_usd']:.0f}, 95% CI +/- ${t['ci95_halfwidth_usd']:.0f}, MDE80 ${t['mde80_usd']:.0f}, "
+                          f"power {t['power_two_sided_05']:.0%}")
+        print("   block length / washout (weather-adjusted e2):")
+        for k, v in res["block_variants_e2"].items():
+            a1, a2 = v["1s"], v["2s"]
+            print(f"     {k:7s} SD ${a1['sd_usd']:.0f}, 95% CI +/- ${a1['ci95_halfwidth_usd']:.0f}, power 1 season "
+                  f"{a1['power_two_sided_05']:.0%}, 2 seasons {a2['power_two_sided_05']:.0%}")
+        print(f"   daily coin flip, model carryover (noise-free e1 minus truth): ${res['spike_carryover_bias_usd']:+.1f} on the season total")
+    _save("design2027", out)
+
+
 def _fourway_metrics(tr: pd.DataFrame) -> dict[str, float]:
     sm = cf.summarize(tr)
     return {"bill_usd": sm["bill_usd"], "supply_usd": sm["cost_usd"], "delivery_usd": sm["delivery_usd"],
@@ -362,6 +438,7 @@ def main() -> None:
     sub.add_parser("fourway", help="schedule x controller comparison with the rev 4.1 controller emulated on each schedule")
     sub.add_parser("pjm", help="PJM day-ahead/day-of forecasts: spike predictability, forecast-triggered strategies, 5CP")
     sub.add_parser("loads", help="CT audit + unmonitored baseline by service leg and outdoor temperature")
+    sub.add_parser("design", help="2027 A/B design: effect size, washout (model + measured), power for blocks vs spike-day randomisation")
     a = ap.parse_args()
     if a.cmd == "pull":
         data.pull(a.start, a.stop, a.refresh)
@@ -369,7 +446,7 @@ def main() -> None:
         return
     w = data.load()
     {"fit": cmd_fit, "counterfactual": cmd_counterfactual, "validate": cmd_validate, "costcurve": cmd_costcurve,
-     "fourway": cmd_fourway, "pjm": cmd_pjm, "loads": cmd_loads}[a.cmd](w)
+     "fourway": cmd_fourway, "pjm": cmd_pjm, "loads": cmd_loads, "design": cmd_design}[a.cmd](w)
 
 
 if __name__ == "__main__":
