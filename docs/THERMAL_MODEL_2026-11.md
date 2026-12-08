@@ -958,10 +958,14 @@ the ComEd five peaks over all calendar days. Only the capacity section and the
 billed-capacity column of the selective-protection table changed. The rest of
 the `pjm` output was unchanged at the doc's rounding.
 
-**Data note:** `pjm.metered_load` for zone `RTO` holds a second series tagged
-`is_verified=true`, 448 hours of ~38 GW values (not the RTO total) on 19 days.
-Queries must take the per-hour max, as `pjm_value._metered_load` does. Sums or
-means over the raw series are wrong. Fixing the poller is a separate item.
+**Data note (resolved 2026-12-08, #176):** `pjm.metered_load` zone `RTO` used
+to hold a second series tagged `is_verified=true`: 448 hours of 2.9–39.7 GW
+values (not the RTO total) that PJM briefly served and later withdrew. They
+were deleted, and the poller now range-checks rows and stores `is_verified` as
+a field, so each zone is a single series. The 12 RTO hours they had masked
+(Jun 18, Oct 9) were backfilled from PJM. Every day from May 6 to Dec 6 now has
+24 hours for both zones. `pjm_value._metered_load` still takes the per-hour
+max, which is harmless with clean data.
 
 One exception: the Haven blower-state table in
 [Data](#data-what-changed-since-june) is a one-off check from 2026-11-20, not
