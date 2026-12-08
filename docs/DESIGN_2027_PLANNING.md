@@ -171,11 +171,11 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
 | Blocks | **7-day**, switch Mon 00:00 CT; exclude day 1 (cost/energy) or days 1–2 (temperature/comfort); 2-day sensitivity for all |
 | Arm B release / rebound | No change unless the model shows a clear gain before the freeze |
 | Control path | TCC cloud through 2028; local control after the follow-up |
-| Capacity protection | Proposed: shared protocol in **both** arms on flagged days, flag days kept in the analysis (see below). Pending sign-off |
+| Capacity protection | **Decided 2026-12-08:** shared protocol in **both** arms on flagged days (ComEd-zone forecast ≥ 19 GW the day before, weekdays), flag days kept in the primary analysis and also reported separately. Build and replay-test this winter; log-only before arm 1 |
 | Thermostat control sensing | Proposed: average two RedLINK sensors (C7189R1004): the existing 2F primary bedroom (door closed) + a new one in the 1F kitchen hallway (open to the living room, tees to the foyer). Install this winter so the model can be refit and Arm A setpoints checked before the freeze; frozen through 2028. The CTK04 install guide (Honeywell 69-2688, Rev. 10-15) confirms up to 6 wireless sensors and that "if multiple sensors are used, the thermostat will respond to an average". Add via MENU > INSTALLER OPTIONS > (date code) > WIRELESS DEVICE MANAGER > ADD DEVICE. The guide doesn't say whether the thermostat's own built-in sensor joins the average, or what the display shows: check on the device after pairing |
 | Sensors to add before arm 1 | WH31 beside each RedLINK sensor (control-temperature proxy at 0.18°F resolution), attic and supply-air probes (WN34-type; ingest change needed), second CT set under investigation. The office (desk) is already covered by the gateway |
 
-## Capacity protection as a shared protocol (proposal)
+## Capacity protection as a shared protocol (decided 2026-12-08)
 
 The capacity charge is set by ~10 hours a year, which fall wherever the calendar
 puts them, so the A/B design can't test it. Running it in both arms keeps it out
@@ -218,6 +218,45 @@ Before the freeze: reprogram the schedule, return the fan to Follow Schedule
 blower energy and re-evaporates coil moisture), and clear the Permanent hold.
 The notifier's frozen-program check alerts on all four kinds of drift once
 armed (`PROGRAM_CHECK_FROM`).
+
+## Continuous fan: what 2026 shows (2026-12-08)
+
+Rationale (Chris): the basement runs ~3°F cooler, and a floor-level basement
+return feeds the trunk just before the filter, so a continuously running blower
+should carry that cooler air upstairs while the compressor is idle.
+
+Data: 15-min, Jun 1 – Sep 30, compressor off for at least the past hour.
+Fan Auto/Circulate before 2026-07-17, On from 2026-07-21.
+
+| | Result |
+|---|---|
+| Blower at fan-only | 25% speed, ~550 CFM, ~67 W (26 W standby). About 1 kWh/day extra, ~$10–15/season |
+| 2F minus 1F | −1.0°F with the fan On vs 0.0°F before; hour- and weather-adjusted −0.9°F (SE 0.17) |
+| Within the pre-period (Circulate, 1–7pm) | fan-running intervals were *not* more mixed (−0.2 vs −1.0°F, on hotter days) |
+| Above grade minus basement | 4.2°F with the fan On (Jul 21 – Aug 3) vs 5.7°F on the four fan-Auto days with basement data (n = 37, different weather) |
+| Return air (Haven) | 77.0°F, warmer than both floors (75.6°F) and the basement (71.8°F) |
+
+Reading:
+- The direction fits the idea (upstairs cooler, basement gap smaller), but
+  the fan change coincided with the program change (07-31), later-summer sun
+  and weather, and the within-period contrast disagrees. 2026 can't separate
+  them, and AC energy can't be attributed to the fan at all.
+- The Haven return reading being warmest of all is either sensor placement or
+  offset, or a sign the mixed return isn't cool. It can't be used to infer
+  how much basement air the return carries.
+- **The planned supply-air probe answers it directly.** With the compressor
+  off, cooling delivered = 1.08 × 550 CFM × (room − supply) BTU/h. Each 1°F
+  is ~590 BTU/h, worth ~50 W of compressor power at a typical EER of 12,
+  against ~41 W of extra blower. So the fan pays for itself only if supply
+  air runs ≳1°F below the rooms it reaches, before counting latent effects
+  (a fan running after the compressor stops can re-evaporate coil water).
+
+Proposal: a fan test in May 2027, before arm 1, with the new sensors in place.
+Alternate fan On / Follow Schedule in 2–3-day blocks for about three weeks;
+measure supply-minus-room temperature, 2F−1F, the basement gap, indoor dew
+point, and weather-adjusted AC runtime. Freeze the winner in **both** arms.
+A shared fan setting doesn't bias the A/B; it only has to be identical in
+both arms and in 2028.
 
 ## Comparator decision (2026-12-08)
 
