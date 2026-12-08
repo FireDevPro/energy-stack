@@ -26,7 +26,7 @@ Per-service reference for the energy-stack Docker Compose project. Companion to 
 - [haven-ingest](#haven-ingest) — HAVEN Central Air Monitor local API poller
 - [ecowitt-ingest](#ecowitt-ingest) — Ecowitt GW1200 push receiver (`ecowitt.weather`)
 - [telegram-notifier](#telegram-notifier) — daily summary + alert checker
-- [loki & promtail](#loki--promtail) — debug log store (read on demand; no service depends on it)
+- [loki & alloy](#loki--alloy) — debug log store (read on demand; no service depends on it)
 - [mosquitto, mosquitto-init, telegraf](#mosquitto-mosquitto-init-telegraf-comfortnet-pipeline-profile-mqtt) — ComfortNet MQTT pipeline (profile `mqtt`)
 
 ---
@@ -129,7 +129,7 @@ Design: [`docs/INFLUXDB_RETENTION.md`](INFLUXDB_RETENTION.md).
 
 > **Deployed but UNUSED (2026-07).** Grafana is no longer the visualization layer — the live UI is the **surface-kiosk** wall display (custom weather board + Vigil cockpit). See [DASHBOARDS.md](DASHBOARDS.md). Since 2026-09-13 it sits behind the compose `grafana` profile, so a plain `up -d` leaves it stopped; this section documents it for reference (removal candidate).
 
-Image: `grafana/grafana-oss:11.4.0` · Port: `3000` · Volumes: `grafana_data`, `./grafana/provisioning:ro`, `./grafana/dashboards:ro`
+Image: `grafana/grafana:13.3.3` (on-demand profile `grafana`; bumped from 11.4.0 on 2026-12-08, not yet started on 13.x) · Port: `3000` · Volumes: `grafana_data`, `./grafana/provisioning:ro`, `./grafana/dashboards:ro`
 
 InfluxDB and Loki provisioned as datasources (read-only via `editable: false`); start with `docker compose --profile grafana up -d grafana` to use Explore against Loki. Five dashboards provisioned from disk (`grafana/dashboards/`):
 
@@ -554,17 +554,19 @@ Single-bot Telegram client (`@EnergyStackBot`, separate from any other Telegram 
 
 ---
 
-## loki & promtail
+## loki & alloy
 
-Images: `grafana/loki:3.3.2`, `grafana/promtail:3.3.2` · Loki port: `3100` (published on all Pi interfaces) · Volumes: `loki_data`, `promtail_positions`, `/var/lib/docker/containers:ro`, `/var/run/docker.sock:ro`
+Images: `grafana/loki:3.7.11`, `grafana/alloy:v1.22.0` · Loki port: `3100` (published on all Pi interfaces) · Volumes: `loki_data`, `alloy_data`, `/var/run/docker.sock:ro`
+
+Alloy replaced Promtail on 2026-12-08. Promtail is end-of-life; its last release was 3.6.11 in May 2026. The Alloy config was generated with `alloy convert --source-format=promtail`, and the labels are unchanged.
 
 **Role: debug log store, read on demand. No service depends on it.** It is the only container-log history that survives a deploy (a `deploy/**` merge recreates containers, which wipes `docker logs`). Readers are humans and AI sessions doing health checks or incident digs; the cockpit and controller never query it.
 
-Single-node Loki, 7-day retention, tsdb v13 schema, filesystem storage. Promtail uses Docker service discovery filtered to `com.docker.compose.project=energy-stack` so it only ships logs from this stack's containers (not all Docker activity on the Pi).
+Single-node Loki, 7-day retention, tsdb v13 schema, filesystem storage. Alloy uses Docker service discovery filtered to `com.docker.compose.project=energy-stack` so it only ships logs from this stack's containers (not all Docker activity on the Pi).
 
 Labels: `service` (compose service name), `container`, `project`, `stream`. The JSON parsing stage extracts `level` and `msg` but only promotes `level` to a label, so queries can filter by `{service="hvac-scheduler", level="error"}`.
 
-**No env on either container** — config files mount-mounted from `loki/loki-config.yml` and `promtail/promtail-config.yml`.
+**No env on either container** — config files mounted from `loki/loki-config.yml` and `alloy/config.alloy`. Alloy's UI/metrics listener is bound to 127.0.0.1 inside its container (not published).
 
 **Loki healthcheck:** `wget /ready`.
 
@@ -596,7 +598,7 @@ Three services gated behind compose profile `mqtt`. The standard `docker compose
 |---|---|---|
 | `mosquitto-init` | `./mosquitto-init` (one-shot) | Regenerates broker password file from env vars on every `--profile mqtt up`. Idempotent. Mosquitto depends on it via `service_completed_successfully`. |
 | `mosquitto` | `eclipse-mosquitto:2` | TLS-only MQTT broker on `:8883`. Cert material at `/opt/mosquitto-certs/` on Pi-lab (CA + server cert/key generated via `deploy/energy-stack/mosquitto/scripts/`). ACL file gates publishers/consumers per identity. |
-| `telegraf` | `telegraf:1.32-alpine` | MQTT consumer subscribing to `home/utility-room/hvac/comfortnet/+`. Writes received frames into InfluxDB as `hvac.comfortnet` (continuous fields downsample-eligible) and `hvac.comfortnet.events` (event-only, written direct to longterm). |
+| `telegraf` | `telegraf:1.40.4-alpine` | MQTT consumer subscribing to `home/utility-room/hvac/comfortnet/+`. Writes received frames into InfluxDB as `hvac.comfortnet` (continuous fields downsample-eligible) and `hvac.comfortnet.events` (event-only, written direct to longterm). |
 
 **Three identities** in the password file: `comfortnet-publisher` (Pi-3B sniffer; write-only on `home/utility-room/hvac/comfortnet/#`), `telegraf` (Pi-lab consumer; read-only on the same subtree), `n8n` (read-only on `home/utility-room/hvac/comfortnet/events/#`).
 

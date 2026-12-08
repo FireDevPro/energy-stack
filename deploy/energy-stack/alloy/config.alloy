@@ -1,0 +1,78 @@
+// Alloy config: ship this stack's Docker container logs to Loki.
+// Replaces promtail (EOL, last release 3.6.11 in May 2026). Generated with
+// `alloy convert --source-format=promtail` from the old promtail-config.yml,
+// then tidied; labels are unchanged: container, stream, service, project,
+// level (+ service_name, added by Loki).
+//
+// Only containers from the energy-stack compose project are shipped, not
+// chris-brain / dns-stack / etc.
+
+logging {
+  level = "warn"
+}
+
+discovery.docker "energy_stack" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "30s"
+
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=energy-stack"]
+  }
+}
+
+discovery.relabel "energy_stack" {
+  targets = []
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+}
+
+loki.source.docker "energy_stack" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.energy_stack.targets
+  relabel_rules = discovery.relabel.energy_stack.rules
+  forward_to    = [loki.process.json_level.receiver]
+}
+
+// Our Python services emit JSON lines. Parse them and promote only `level`
+// to a label; `msg` stays in the line (high-cardinality labels hurt Loki).
+loki.process "json_level" {
+  stage.json {
+    expressions = {
+      level = "level",
+    }
+  }
+
+  stage.labels {
+    values = {
+      level = null,
+    }
+  }
+
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

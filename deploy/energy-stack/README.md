@@ -32,8 +32,8 @@ Docker Compose project running on Pi-lab (`192.168.20.10`) — InfluxDB + Grafan
 | `ecowitt-ingest` | GW1200 push receiver: WN31 shaded → `ch1_*` (canonical analysis field per spec §6) + gateway alias `outdoor_*` (descriptive), WS90 sun → `ws90_*` + wind/solar/rain, 60-s cadence | 8088 | [SERVICES.md#ecowitt-ingest](../../docs/SERVICES.md#ecowitt-ingest) |
 | `influx-init` | One-shot: provisions `energy-longterm` bucket + 1-min downsample task | — | [SERVICES.md#influx-init](../../docs/SERVICES.md#influx-init) |
 | `telegram-notifier` | Daily 8 AM summary + 5-min alert checker; posts to the Chief's alert intake (pi-lab:4014), not Telegram, since 2026-10-20; price spikes are episode alerts (start / band / end) | — | [SERVICES.md#telegram-notifier](../../docs/SERVICES.md#telegram-notifier) |
-| `loki` | Debug log store (7-day retention; read on demand, no service depends on it) | 3100 | [SERVICES.md#loki--promtail](../../docs/SERVICES.md#loki--promtail) |
-| `promtail` | Container log shipper → Loki | — | [SERVICES.md#loki--promtail](../../docs/SERVICES.md#loki--promtail) |
+| `loki` | Debug log store (7-day retention; read on demand, no service depends on it) | 3100 | [SERVICES.md#loki--alloy](../../docs/SERVICES.md#loki--alloy) |
+| `alloy` | Container log shipper → Loki (replaced promtail 2026-12-08) | — | [SERVICES.md#loki--alloy](../../docs/SERVICES.md#loki--alloy) |
 | `mosquitto` | MQTT broker for ComfortNet pipeline (TLS, profile=mqtt) | 8883 | [COMFORTNET_USE_CASES.md](../../docs/COMFORTNET_USE_CASES.md) · [comfortnet repo](https://github.com/Promithius-DR/comfortnet) |
 | `mosquitto-init` | Generates broker password file from env vars (one-shot) | — | [COMFORTNET_USE_CASES.md](../../docs/COMFORTNET_USE_CASES.md) · [comfortnet repo](https://github.com/Promithius-DR/comfortnet) |
 | `telegraf` | MQTT consumer → InfluxDB (continuous → energy, events → energy-longterm) | — | [COMFORTNET_USE_CASES.md](../../docs/COMFORTNET_USE_CASES.md) · [comfortnet repo](https://github.com/Promithius-DR/comfortnet) |
@@ -150,7 +150,7 @@ Currently covered (22 test files across 11 services + scripts/ suite as of 2026-
 - `thermostat_poller/test_thermostat_poller.py`
 - `scripts/tests/` — four test files: `test_backfill_pjm.py`, `test_influx.py`, `test_parser.py`, `test_scrape_pjm_5cp_pdf.py` (run automatically by `run_tests.sh` extras block)
 
-Services without dedicated test files: `influx-init`, `mosquitto-init` (one-shot provisioning shell), `telegraf` (config-only). The compose-controlled containers (`influxdb`, `grafana`, `loki`, `promtail`, `mosquitto`) are all upstream images with no Python under test.
+Services without dedicated test files: `influx-init`, `mosquitto-init` (one-shot provisioning shell), `telegraf` (config-only). The compose-controlled containers (`influxdb`, `grafana`, `loki`, `alloy`, `mosquitto`) are all upstream images with no Python under test.
 
 > **History note**: until 2026-05-07 every service's tests file was named `tests.py`. The CodeX review caught that pytest couldn't collect more than one of them in a single invocation (duplicate top-level `tests` module name). The rename to `test_<service>.py` makes single-pass collection from the stack root work correctly.
 
@@ -243,7 +243,7 @@ Opens in `$EDITOR` with values decrypted; re-encrypts on save.
 | `hvac_scheduler_data` | hvac-scheduler | `/data/overrides.json` (manual / vacation overrides). (`/data/director_token.json` was the Control4 token of the retired pyControl4 path — no longer written behind the `ThermostatClient` seam.) |
 | `thermostat_poller_data` | thermostat-poller | (`/data/director_token.json` was its own Control4 token under the retired pyControl4 path — no longer written behind the `ThermostatClient` seam.) |
 | `loki_data` | loki | Log chunks (7-day retention configured in `loki/loki-config.yml`) |
-| `promtail_positions` | promtail | Cursor positions per container log file (avoids re-shipping after restart) |
+| `alloy_data` | alloy | Alloy storage path: per-container log positions (avoids re-shipping after restart) |
 
 ## ComfortNet pipeline deployment (profile=mqtt)
 
@@ -266,6 +266,13 @@ scp /opt/mosquitto-certs/ca.crt comfortnet:/etc/comfortnet/ca.crt
 
 # 3. Set the three MQTT passwords in .env (see .env.example for the keys).
 # Then re-encrypt secrets/env.sops.env per the SOPS section below.
+```
+
+**Image updates are manual.** The CI deploy runs `docker compose pull/up` without `--profile mqtt` and `.env` doesn't set `COMPOSE_PROFILES`. A merge therefore never pulls or recreates `mosquitto` or `telegraf`, even when their image tag changes. After merging such a change, run this on Pi-lab:
+
+```bash
+cd ~/energy-stack && docker compose --profile mqtt pull mosquitto telegraf \
+  && docker compose --profile mqtt up -d mosquitto telegraf
 ```
 
 **Bring the pipeline up:**
