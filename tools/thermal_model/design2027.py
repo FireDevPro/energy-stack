@@ -51,7 +51,13 @@ LIVE = ("2026-07-06", "2026-09-30")  # real controller live, config unchanged
 BLOCK_DAYS = 14
 WASHOUT_DAYS = 2
 NOISE_BLOCK_DAYS = 7
+# The Arm A schedule frozen on 2026-05-26 (THERMOSTAT_ARM_A_SCHEDULE.md, deleted in #106;
+# see git acb195c^). It is built on the DTOD windows: Wake 5am 73F, Leave 1pm 78F
+# (= Mid-Day Peak 1-7pm), Return 7pm 75F, Sleep 10pm 73F.
+ORIGINAL_ARM_A_F: dict[int, float] = {h: 78.0 if 13 <= h < 19 else 75.0 if 19 <= h < 22 else 73.0 for h in range(24)}
+
 ARM_A_PROGRAMS: dict[str, dict[int, float]] = {
+    "original 4-period Arm A (2026-05-26 freeze)": ORIGINAL_ARM_A_F,
     "current program": cf.OBSERVED_PROGRAM_F,
     "3-period 23.0/25.5": cf.three_period_program(24.0, 23.0, 3, 25.5),
 }

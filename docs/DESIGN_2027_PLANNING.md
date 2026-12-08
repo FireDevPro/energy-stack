@@ -58,8 +58,18 @@ covers.
 
 | Arm A program | A season $ | B season $ | Modelled effect | Comfort cost in B |
 |---|---|---|---|---|
-| Current program (75 / 79°F pm setback) | $340 | $241 | **−$99 (−29%)** | 52 h above 80°F |
-| 3-period 23.0 → 25.5°C | $287 | $236 | **−$51 (−18%)** | 16 h above 80°F |
+| **Original 4-period Arm A** (frozen 2026-05-26: 73°F 10pm–1pm, 78°F 1–7pm, 75°F 7–10pm) | $354 | $269 | **−$85 (−24%)** | 10 h above 80°F |
+| Current program (drifted warmer: ~75°F, 79°F 1–7pm, ~76°F evening) | $340 | $241 | **−$99 (−29%)** | 52 h above 80°F |
+| 3-period 23.0 → 25.5°C (thermal-model optimizer candidate) | $287 | $236 | **−$51 (−18%)** | 16 h above 80°F |
+
+- **The original Arm A is the designed baseline.** It was frozen on
+  2026-05-26 in `THERMOSTAT_ARM_A_SCHEDULE.md` (deleted in #106; recover it
+  from git `acb195c^`).
+  - Its periods follow ComEd's DTOD windows: the 1–7pm setback is exactly the
+    Mid-Day Peak window, and the 73°F nights fall inside the overnight window.
+  - All setpoints stay within ASHRAE 55.
+- **The thermostat ran a drifted version in summer 2026**, about 2°F warmer
+  outside the peak window.
 
 - Holds happened on **114 of 122 days**; the real 2026 log had 79 of 82
   measured days. The effect is spread across the season.
@@ -69,8 +79,13 @@ covers.
   next-day rebound that the model doesn't have (section 2): about 1.3 kWh per
   hold-hour, or roughly 370 kWh over 2026's 282 hold-hours. At morning and
   overnight prices that is about **$30–35 a season** the model doesn't
-  subtract. A realistic planning effect is therefore about **−$65** with the
-  current program and **−$20 to −$35** with the 3-period program.
+  subtract. Realistic planning effects:
+
+  | Arm A program | Realistic effect |
+  |---|---|
+  | Original 4-period | −$50 to −$55 |
+  | Current program | about −$65 |
+  | 3-period | −$20 to −$35 |
 - Choosing the Arm A program is the biggest single decision for the study.
   - With the 3-period program, Arm A is the better comfort baseline and the
     controller's marginal value is smaller.
@@ -118,15 +133,17 @@ covers.
 
 ### 3. Power and precision (season totals, weather-adjusted e2, one season)
 
-| Design | Current program: 95% CI ± | power | 3-period: 95% CI ± | power |
-|---|---|---|---|---|
-| 14-day blocks, 2-day washout (**documented plan**) | $89 | 58% | $74 | 27% |
-| 10-day blocks, 2-day washout | $84 | 64% | $68 | 31% |
-| 7-day blocks, 2-day washout | $79 | 68% | $66 | 33% |
-| 7-day blocks, 1-day washout | $66 | 83% | $57 | 42% |
-| Daily coin flip, carryover-adjusted | $98 | 51% | $82 | 23% |
+| Design | Original 4-period: CI ± / power | Current: CI ± / power | 3-period: CI ± / power |
+|---|---|---|---|
+| 14-day blocks, 2-day washout (**documented plan**) | $88 / 47% | $88 / 59% | $75 / 26% |
+| 10-day blocks, 2-day washout | $70 / 67% | $84 / 63% | $67 / 32% |
+| 7-day blocks, 2-day washout | $75 / 61% | $79 / 69% | $68 / 31% |
+| 7-day blocks, 1-day washout | $65 / 73% | $65 / 84% | $59 / 40% |
+| Daily coin flip, carryover-adjusted | — | $98 / 51% | $82 / 23% |
 
-Power = chance of a two-sided p < 0.05 at the modelled effect ($99 or $51).
+Power = chance of a two-sided p < 0.05 at the modelled effect ($85, $99 or
+$51). Simulation noise is about ±$5 on the CI widths, so treat neighbouring
+rows that differ by less than that as equal.
 The realistic effects are smaller (section 1), so treat these as upper bounds.
 
 - **Two seasons** (2027 + 2028) roughly halve the variance:
@@ -149,6 +166,11 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
 
 1. **Arm A program:** decide first, because it halves or doubles the expected
    effect. Then freeze the program and the controller config.
+   - **The original 4-period schedule is the natural choice.** It is the
+     designed, DTOD-aligned baseline, and its Arm B has the fewest hours
+     above 80°F.
+   - **The thermostat must be reprogrammed back to it before the freeze**,
+     because it currently runs the drifted version.
 2. **Block length: 7-day blocks** switching Monday 00:00 CT. Primary analysis
    excludes **1 washout day** for cost and energy outcomes, and **2** for
    temperature and comfort outcomes, given the basement and second-night signal.
