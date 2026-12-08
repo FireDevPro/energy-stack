@@ -510,6 +510,8 @@ New Grafana dashboard: `iaq-comparison.json` — Haven (return-air mix) vs therm
 
 Why this matters for the existing scheduler: the return-air mix is a **fundamentally better whole-home signal** than a single wall thermostat (volume-weighted average of every room contributing to the return). Hallway thermostats often read drier than the actual house average because moisture loads (cooking, showers, basements) get pulled into the return mix. The new data makes calibration vs. mixed-air the diagnosis path for "does the humid override threshold need re-tuning."
 
+**Correction (2026-11-20):** this holds only while the blower is running. The monitor is inside the return duct just before the air handler. With the blower off it reads the air standing in the duct, on average 3.4°F below the room sensors. Gate on blower state before comparing it with the thermostat; see [SERVICES.md#haven-ingest](SERVICES.md#haven-ingest).
+
 ### Other research findings (parked)
 
 - **`gridstatus` Python lib** — alternative wrapper for PJM DataMiner2; not adopted (the `pjm-dm2-poller`'s per-feed call set is small enough that direct `aiohttp` is simpler than the abstraction)
