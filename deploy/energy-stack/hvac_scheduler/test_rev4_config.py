@@ -14,6 +14,7 @@ GOOD = (
     "hold_ttl_minutes: 30\n"
     "release_confirm_buckets: 2\n"
     "stale_release_minutes: 30\n"
+    "capacity_protocol: {mode: \"off\"}\n"
 )
 
 

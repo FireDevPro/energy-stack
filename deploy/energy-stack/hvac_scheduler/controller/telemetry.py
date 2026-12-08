@@ -7,7 +7,7 @@ Whitelisted imports only: influx_adapter.write_point, arm_calendar.current_arm_a
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,8 @@ _TRANSITION_REASONS = {
     "REV4_RELEASED_STALE_BACKSTOP", "REV4_ZOMBIE_RELEASED",
     "REV4_ENGAGED", "REV4_ENGAGED_OVER_MANUAL", "REV4_CORRECTED",
     "REV4_WARM_ONLY_RELEASE", "REV4_SPIKE_END_RELEASE", "REV4_HUMIDITY_RELEASE",
+    "REV4_CAPACITY_PRECOOL", "REV4_CAPACITY_PROTECT", "REV4_ENGAGED_ON_CAPACITY",
+    "REV4_CAPACITY_AT_PROGRAM_RELEASE",
 }
 
 
@@ -118,6 +120,18 @@ class InfluxTelemetry:
                             "baseline_cool": float(baseline_cool),
                             "commanded_cool": float(commanded_cool),
                             "triggered_at_utc": triggered_at_utc})
+
+    def write_capacity_flag(self, *, flag: Any, mode: str) -> None:
+        """One row per in-season weekday, stamped at that day's local midnight,
+        so a re-derivation after a restart overwrites rather than duplicates.
+        Written the evening before (once the forecast cutoff passes). Rev 5."""
+        write_point(self.write_api, self.bucket, "hvac.capacity_flag",
+                    tags={"mode": mode},
+                    fields={"flagged": bool(flag.flagged), "reason": flag.reason,
+                            "forecast_peak_mw": float(flag.forecast_peak_mw or 0.0),
+                            "issued_at": flag.issued_at_utc,
+                            "config_id": self.config_id},
+                    time=datetime.combine(flag.day, time(0), tzinfo=self.tz))
 
     def write_arm_mode(self, now_ct: datetime, scheduler_mode: str) -> None:
         # current_arm_at requires NAIVE CT (rev 3: app.py stripped tzinfo too).

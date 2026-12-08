@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from . import app, program_check as pc
-from .app import ProgramDriftTracker, check_program_drift, parse_window
+from .app import CapacityDayAnnouncer, ProgramDriftTracker, check_program_drift, parse_window
 
 TZ = ZoneInfo("America/Chicago")
 
@@ -153,3 +153,27 @@ def test_check_inside_the_window_alerts_on_drift(monkeypatch: pytest.MonkeyPatch
                                  (date(2027, 5, 17), date(2027, 9, 30)))
     assert [a.key for a in alerts] == ["program_drift:program:2027-06-15"]
     assert "Wake: cool 75.2°F (frozen 73°F)" in alerts[0].text
+
+
+# ---- capacity day notice ----------------------------------------------------
+
+def flag_row(day: int, flagged: bool = True, mw: float = 19480.0, mode: str = "active") -> dict[str, Any]:
+    return {"_time": datetime(2027, 7, day, 0, 0, tzinfo=TZ).astimezone(timezone.utc),
+            "flagged": flagged, "forecast_peak_mw": mw, "mode": mode}
+
+
+def test_capacity_day_announced_once_the_evening_before() -> None:
+    a = CapacityDayAnnouncer(TZ)
+    evening = datetime(2027, 7, 13, 18, 5, tzinfo=TZ)
+    first = a.update([flag_row(13, flagged=False), flag_row(14)], evening)
+    assert [x.key for x in first] == ["capacity_day:2027-07-14"]
+    assert first[0].title == "Capacity day tomorrow (Wed Jul 14)"
+    assert "19.5 GW" in first[0].text and "pre-cools" in first[0].text
+    assert a.update([flag_row(14)], evening + timedelta(minutes=5)) == []
+
+
+def test_capacity_day_log_only_wording_and_past_days_ignored() -> None:
+    a = CapacityDayAnnouncer(TZ)
+    out = a.update([flag_row(12), flag_row(14, mode="log_only")], datetime(2027, 7, 13, 19, tzinfo=TZ))
+    assert [x.key for x in out] == ["capacity_day:2027-07-14"]
+    assert "Log-only" in out[0].text

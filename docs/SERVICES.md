@@ -73,6 +73,7 @@ Single-node InfluxDB 2.7. Bootstraps org/bucket/admin user **only on first run**
 | `pjm.feed_status` | pjm-dm2-poller | tagged `feed`, `success`; one point per feed attempt with `points_written`, `error_type`, `error_msg` fields. **The per-feed health signal** — telegram-notifier's `check_pjm_feed_failures` and `check_pjm_feed_freshness` both consume it |
 | `pjm.poller_heartbeat` | pjm-dm2-poller | one row per loop cycle (hourly), single field `alive=1`. Liveness signal for telegram-notifier's `check_poller_silence` so the long quiet stretches between scheduled feeds don't look like a dead poller |
 | `hvac.actions` | hvac-scheduler | Scale-neutral (`unit` tag = `F`/`C`; values stay in the controller's `temp_scale`). Tags: `unit`, `tier`, `action_label` (`SPIKE`/`RELEASE`), `dry_run`. Fields: `commanded_cool`, `commanded_heat`, `baseline_cool` (= observed device `ScheduleCoolSp`), `schedule_cool` (same value, explicit name), `drift` (`= commanded_cool − schedule_cool`), `humidity_gated` (0/1), `setpoint_reason`, `applied` (0/1), `error`, `config_id` (loaded config's SHA256), `hold_expires_at` (RFC3339, `""` when no hold), `actual_indoor_temp`, `actual_cool_before`, `actual_heat_before`, `actual_humidity`. One row per action attempt |
+| `hvac.capacity_flag` | hvac-scheduler | Rev 5 capacity protocol. One row per in-season weekday at that day's local midnight, written the evening before. Tag `mode` (`log_only`/`active`); fields `flagged` (bool), `reason` (`flagged`, `below_threshold`, `no_forecast`), `forecast_peak_mw`, `issued_at`, `config_id` |
 | `hvac.price_overlay` | hvac-scheduler | tag `prev_tier`, `new_tier`, `unit` (`F`/`C`); fields `current_price_cents`, `baseline_cool`, `commanded_cool`, `triggered_at_utc`. Warm-only RTP tier transitions only (not every tick) |
 | `hvac.arm_mode` | hvac-scheduler | tag `scheduler_mode`, `arm` (when applicable); field `mode_actual` ∈ {`outside-window`, `off-protocol-<mode>`}. **Canonical scheduler-alive signal** — the watchdog reads this measurement to determine whether to emit a `hvac.heartbeat` down-beacon |
 | `hvac.heartbeat` | hvac-scheduler-watchdog | field `controller_alive` (only `false` is ever written — no-news-is-good-news; absence of recent rows says nothing about liveness, the canonical signal is recent `hvac.arm_mode`) |
@@ -366,7 +367,8 @@ All setpoint values are scale-neutral: the `unit` tag records the controller's `
 
 | Measurement | Tags | Fields |
 |---|---|---|
-| `hvac.actions` | `unit`, `tier`, `action_label` (`SPIKE`/`RELEASE`), `dry_run` | `commanded_cool`, `commanded_heat`, `baseline_cool` (= observed device `ScheduleCoolSp`), `schedule_cool` (same value, explicit name), `drift` (`= commanded_cool − schedule_cool`), `humidity_gated` (0/1), `setpoint_reason` (rev 4 reason code), `applied` (0/1), `error` (`""` when none), `config_id`, `hold_expires_at` (RFC3339, `""` when no hold), `actual_indoor_temp`, `actual_cool_before`, `actual_heat_before`, `actual_humidity`. One row per action attempt. |
+| `hvac.actions` | `unit`, `tier`, `action_label` (`SPIKE`/`CAPACITY`/`RELEASE`), `dry_run` | `commanded_cool`, `commanded_heat`, `baseline_cool` (= observed device `ScheduleCoolSp`), `schedule_cool` (same value, explicit name), `drift` (`= commanded_cool − schedule_cool`), `humidity_gated` (0/1), `setpoint_reason` (rev 4 reason code), `applied` (0/1), `error` (`""` when none), `config_id`, `hold_expires_at` (RFC3339, `""` when no hold), `actual_indoor_temp`, `actual_cool_before`, `actual_heat_before`, `actual_humidity`. One row per action attempt. |
+| `hvac.capacity_flag` | `mode` | `flagged`, `reason`, `forecast_peak_mw`, `issued_at`, `config_id`. Rev 5 capacity protocol; see the controller spec. |
 | `hvac.price_overlay` | `prev_tier`, `new_tier`, `unit` | `current_price_cents`, `baseline_cool`, `commanded_cool`, `triggered_at_utc`. Tier transitions only (not every tick). |
 | `hvac.arm_mode` | `scheduler_mode`, `arm` (when in an arm window) | `mode_actual` ∈ {`outside-window`, `off-protocol-<mode>`}. Written on a ≤5-min cadence — canonical scheduler-alive signal that the watchdog reads. (The `experiment` arm-gated branch is the retained 2027 layer, not implemented in rev 4.) |
 
@@ -556,6 +558,7 @@ Single-bot Telegram client (`@EnergyStackBot`, separate from any other Telegram 
     - system mode not Auto.
 
     One `chris`-lane alert per issue per local day, and one `ok` when it clears; a poller gap is not a clear. Replayed over Jun–Dec 2026, it would have flagged the program drift from 2026-07-31 (Wake cool 75.2°F against 73°F) and the fan set to On from 2026-07-17, both unnoticed at the time.
+  - **Capacity day** (rev 5 controller): one `chris`-lane notice per flagged day, sent once the controller writes the `hvac.capacity_flag` row the evening before (after the 18:00 forecast cutoff). Wording says when the protocol is `log_only`.
 - **Backup notifications** (separate path — not by this service, but by `pi-backup.sh` reading the same `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` from `.env`).
 
 **Env:**

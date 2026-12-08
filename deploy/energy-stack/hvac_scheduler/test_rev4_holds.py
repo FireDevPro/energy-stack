@@ -16,7 +16,8 @@ def _cfg(tmp_path):
         "price_tiers_cents: {elevated_at: 10, scarcity_at: 20, hysteresis_cents: 2}\n"
         "elevated_offset: 1.5\nscarcity_absolute: 29.5\nheat_floor: 18.5\n"
         "humidity_guard: {rh_max_pct: 61, rh_clear_pct: 58}\n"
-        "hold_ttl_minutes: 30\nrelease_confirm_buckets: 2\nstale_release_minutes: 30\n",
+        "hold_ttl_minutes: 30\nrelease_confirm_buckets: 2\nstale_release_minutes: 30\n"
+        "capacity_protocol: {mode: \"off\"}\n",
         encoding="utf-8")
     return load_config(str(p), temp_scale_env="C")
 

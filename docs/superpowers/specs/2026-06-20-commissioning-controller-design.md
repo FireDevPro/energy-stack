@@ -1,8 +1,8 @@
 ---
 date: 2026-06-20
-revised: 2026-08-09
+revised: 2026-12-08
 owner: chris
-status: active (revision 4.1 — live in production since 2026-07-06; go-active validation record below)
+status: active (revision 4.1 live in production since 2026-07-06; revision 5 capacity protocol added 2026-12-08, `log_only`)
 role-label: code-team
 supersedes_intent_of: the now-removed day-type / deep-precool controller model (its docs were deleted in the demolition); revision 4 additionally supersedes revision 3's always-hold normal tier, config schedule copy, and extreme tier
 depends_on: Control4->TCC actuation swap (landed; timed holds live since #112)
@@ -85,6 +85,67 @@ the safe, correct state; acting on stale data buys little and costs trust.
 Rev 4.1 (2026-07-06, operator directive after the first live spike): live
 releases are active writes; TTL lapse demoted to pure dead-controller safety
 net — the two mechanisms are independent.
+
+## Revision 5 (2026-12-08) — capacity protocol
+
+Decided for the 2027 experiment (`docs/DESIGN_2027_PLANNING.md`): a fixed
+protocol on forecast capacity days, run in **both** arms, so the A/B still
+measures only the price controller. It brings back, in a bounded form, three
+things rev 4 removed: a day-ahead trigger, a below-program hold, and capacity
+(5CP) protection. Code: `controller/capacity.py`, `holds._decide_with_protocol`.
+
+**Why.** ComEd sets the capacity obligation from the house's demand in ~10
+summer hours (PJM's 5 system peaks + ComEd's 5 zone peaks), worth ~$116/yr per
+kW removed. The A/B design can't test it (the hours land in whichever arm is
+active), and the price controller can *add* load there by releasing holds at
+4-5pm (modelled B: 0.39 kW in the 2026 capacity hours vs 0.09 for A).
+
+**Flag** (local day D, decided from data that existed the evening before, so a
+restart re-derives the same answer): a weekday inside the season (Jun 1 -
+Sep 30), and the peak of the latest PJM ComEd-zone load forecast issued by
+18:00 on D-1 is ≥ 19,000 MW. Replayed on the stored 2026 forecasts, it flags
+exactly the 13 days of the planning analysis, including every 2026 capacity day.
+
+**Protocol on a flagged day:**
+
+| Phase | Time | Cool hold |
+|---|---|---|
+| precool | 03:00-13:00 | 22.5 °C, **below** the program |
+| — | 13:00-15:00 | program |
+| protect | 15:00-18:00 | 26.5 °C, above the program |
+
+**Decision rules** (only when the protocol applies; otherwise rev 4 runs unchanged):
+- The protocol setpoint replaces the program as the baseline the price tiers
+  offset from: a spike during protect goes to 28.0 (elevated) or 29.5
+  (scarcity), during precool to 24.0. Warmer always wins.
+- **The one exception to warm-only:** precool may hold below the program.
+  Bounded by config invariants (precool ≥ heat_floor + 2.5 °C; precool <
+  protect; windows ordered) and by the device min/max (Safety #1).
+- Humidity gates only the price warmth. Under the gate the protocol stands:
+  releasing protect would put cooling back into the capacity hours, and a
+  precool hold is cooling.
+- Manual holds are overridden only warmward (as rev 4).
+- Protocol equal to the program: no hold (an owned one is released).
+- Window end: the rev 4 path runs again, which releases the own hold.
+
+**Safety is unchanged.** Same timed holds (30-min TTL, never Permanent), same
+own-hold record and zombie cleanup, heat pinned to `heat_floor`. A dead
+controller reverts to the program within the TTL, as for a spike hold.
+
+**Modes** (`capacity_protocol.mode`): `off`; `log_only` (flag rows + trace
+fields, no device writes; the 2027 pre-season setting); `active`. `shadow`
+scheduler mode still blocks every write.
+
+**Telemetry.** `hvac.capacity_flag`: one row per in-season weekday, stamped at
+that day's local midnight (re-derivation overwrites), written the evening
+before; tag `mode`, fields `flagged`, `reason`, `forecast_peak_mw`,
+`issued_at`, `config_id`. `hvac.actions`: `action_label` `CAPACITY`; reasons
+`REV4_CAPACITY_PRECOOL`, `REV4_CAPACITY_PROTECT`, `REV4_ENGAGED_ON_CAPACITY`,
+`REV4_CAPACITY_AT_PROGRAM_RELEASE`. Trace: `capacity_mode`, `capacity_flag`,
+`capacity_phase`, `capacity_cool`. The notifier sends a day-before notice.
+
+**Requirement on the 2027 arm layer (not built yet):** in Arm A the price
+tiers are off but the capacity protocol must still write to the device.
 
 ## How 2026 runs
 

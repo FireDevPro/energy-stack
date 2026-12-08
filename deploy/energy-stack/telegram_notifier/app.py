@@ -1135,6 +1135,50 @@ from(bucket: "{bucket}")
     return tracker.update(program_check.evaluate(rows, tracker.tz), now)
 
 
+# ---- Capacity day notice (rev 5 controller) ---------------------------------
+
+class CapacityDayAnnouncer:
+    """One chris-lane notice per flagged day, sent once the controller writes
+    the flag row (the evening before, after the forecast cutoff)."""
+
+    def __init__(self, tz: ZoneInfo) -> None:
+        self.tz = tz
+        self.announced: set[date] = set()
+
+    def update(self, rows: list[dict[str, Any]], now: datetime) -> list[Alert]:
+        today = now.astimezone(self.tz).date()
+        self.announced = {d for d in self.announced if d >= today}
+        out: list[Alert] = []
+        for r in sorted(rows, key=lambda r: r["_time"]):
+            day = r["_time"].astimezone(self.tz).date()
+            if day < today or day in self.announced or not r.get("flagged"):
+                continue
+            self.announced.add(day)
+            when = "today" if day == today else "tomorrow" if day == today + timedelta(days=1) else "on"
+            peak = float(r.get("forecast_peak_mw") or 0) / 1000
+            log_only = r.get("mode") != "active"
+            out.append(Alert(
+                key=f"capacity_day:{day.isoformat()}", lane="chris", severity="info",
+                title=f"Capacity day {when} ({day.strftime('%a %b %-d')})",
+                text=(f"ComEd-zone forecast peak {peak:.1f} GW. "
+                      + ("Log-only: the controller is recording what it would do, not changing the thermostat."
+                         if log_only else
+                         "The thermostat pre-cools from 3am to 1pm and holds warmer 3-6pm."))))
+        return out
+
+
+def check_capacity_day(query_api: Any, bucket: str, announcer: CapacityDayAnnouncer,
+                       now: datetime) -> list[Alert]:
+    flux = f'''
+from(bucket: "{bucket}")
+  |> range(start: -1d, stop: 3d)
+  |> filter(fn: (r) => r._measurement == "hvac.capacity_flag")
+  |> filter(fn: (r) => r._field == "flagged" or r._field == "forecast_peak_mw")
+  |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+'''
+    return announcer.update(fetch_one(query_api, flux), now)
+
+
 # ---- Main loop -------------------------------------------------------------
 
 async def daily_summary_loop(cfg: Config, query_api: Any, tz: ZoneInfo, stop: asyncio.Event) -> None:
@@ -1174,6 +1218,7 @@ async def alert_loop(cfg: Config, query_api: Any, stop: asyncio.Event) -> None:
     tracker = PriceSpikeTracker(cfg.price_spike_threshold_c, cfg.price_spike_bands_c, cfg.price_spike_end_readings)
     comed_feed = FeedOutageTracker("comed-poller", "ComEd price feed", COMED_SILENT_TOL_MIN, tz)
     program = ProgramDriftTracker(tz)
+    capacity_days = CapacityDayAnnouncer(tz)
     # Tracker alerts are one-shot (the tracker has already moved on), so they wait here
     # until the intake takes them, outside the dedupe window (a short outage's down and
     # back share a key); the stateless checks simply re-emit next tick.
@@ -1194,6 +1239,8 @@ async def alert_loop(cfg: Config, query_api: Any, stop: asyncio.Event) -> None:
                                                   comed_feed, now), cfg.alert_mute_prefixes))
             pending.extend(filter_muted(run_check("program_drift", check_program_drift, query_api, cfg.influx_bucket,
                                                   program, now, cfg.program_check_window), cfg.alert_mute_prefixes))
+            pending.extend(filter_muted(run_check("capacity_day", check_capacity_day, query_api, cfg.influx_bucket,
+                                                  capacity_days, now), cfg.alert_mute_prefixes))
             alerts: list[Alert] = []
             alerts.extend(run_check("poller_silence", check_poller_silence, query_api, cfg.influx_bucket, cfg.poller_silent_min))
             alerts.extend(run_check("device_status", check_device_status_failures, query_api, cfg.influx_bucket))

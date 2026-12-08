@@ -9,3 +9,12 @@ humidity_guard: {rh_max_pct: 61, rh_clear_pct: 58}  # = 65/62 real; CTK04 reads 
 hold_ttl_minutes: 30
 release_confirm_buckets: 2
 stale_release_minutes: 30
+capacity_protocol:         # rev 5; docs/DESIGN_2027_PLANNING.md (decided 2026-12-08)
+  mode: log_only           # "off" | log_only (flag + trace, no device writes) | active
+  season: {start: "06-01", end: "09-30"}
+  weekdays_only: true
+  forecast_area: COMED
+  threshold_mw: 19000      # ComEd-zone forecast peak; caught every 2026 capacity day
+  issued_by: "18:00"       # latest forecast issued by this local time the day before
+  precool: {start: "03:00", end: "13:00", cool: 22.5}   # the one below-program hold
+  protect: {start: "15:00", end: "18:00", cool: 26.5}   # every 2026 capacity hour fell 4-6pm
