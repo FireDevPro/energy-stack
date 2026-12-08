@@ -74,7 +74,7 @@ and writes InfluxDB.
 ### 4. Observability & Notification (82 nodes)
 The `cockpit` dashboard (FastAPI backend + frontend), `telegram_notifier`
 (alerts including the controller-down beacon), and the Grafana / Loki /
-Promtail visualization and log-shipping stack.
+Alloy visualization and log-shipping stack.
 
 ### 5. Data & Messaging Infrastructure (9 nodes)
 `influx-init` (bucket + downsampling Flux tasks), `mosquitto` (MQTT broker for

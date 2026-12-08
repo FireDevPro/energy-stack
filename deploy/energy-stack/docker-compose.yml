@@ -45,7 +45,8 @@ services:
     # Disabled 2026-09-13 (plan: unused since June, renderer removed). Start on demand with:
     #   docker compose --profile grafana up -d grafana
     profiles: ["grafana"]
-    image: grafana/grafana-oss:11.4.0
+    # grafana-oss stopped publishing at 13.0; grafana/grafana is the OSS build.
+    image: grafana/grafana:13.3.3
     container_name: grafana
     restart: unless-stopped
     ports:
@@ -352,7 +353,7 @@ services:
       INFLUXDB_BUCKET: ${INFLUXDB_INIT_BUCKET}
 
   loki:
-    image: grafana/loki:3.3.2
+    image: grafana/loki:3.7.11
     container_name: loki
     restart: unless-stopped
     ports:
@@ -368,19 +369,20 @@ services:
       retries: 3
       start_period: 30s
 
-  promtail:
-    image: grafana/promtail:3.3.2
-    container_name: promtail
+  alloy:
+    # Log shipper; replaced promtail (EOL) on 2026-12-08. Reads container logs
+    # via the Docker API. UI/metrics bound to localhost inside the container.
+    image: grafana/alloy:v1.22.0
+    container_name: alloy
     restart: unless-stopped
     depends_on:
       loki:
         condition: service_healthy
     volumes:
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./promtail/promtail-config.yml:/etc/promtail/config.yml:ro
-      - promtail_positions:/tmp
-    command: -config.file=/etc/promtail/config.yml
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy_data:/var/lib/alloy/data
+    command: run --storage.path=/var/lib/alloy/data --server.http.listen-addr=127.0.0.1:12345 /etc/alloy/config.alloy
 
   # ---- ComfortNet HVAC pipeline (profile: mqtt) ----
   # Live publisher: github.com/Promithius-DR/comfortnet · Historical design: docs/archive/COMFORTNET_PIPELINE.md
@@ -441,7 +443,7 @@ services:
 
   telegraf:
     profiles: ["mqtt"]
-    image: telegraf:1.32-alpine
+    image: telegraf:1.40.4-alpine
     container_name: telegraf
     restart: unless-stopped
     depends_on:
@@ -464,6 +466,6 @@ volumes:
   hvac_scheduler_data:
   thermostat_poller_data:
   loki_data:
-  promtail_positions:
+  alloy_data:
   mosquitto_passwords:
   mosquitto_data:
