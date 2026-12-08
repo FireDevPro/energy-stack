@@ -23,7 +23,7 @@ onboard sensor and we capture that as the sun comparator. Both streams land
 in the same measurement, distinguished by field name.
 
 Hardware in this deployment:
-    GW1200B v1.4.9    gateway, indoor (basement / utility room), Wi-Fi at
+    GW1200B v1.4.9    gateway, indoor (1F office since 2026-05-25/26), Wi-Fi at
                       192.168.20.141 on the homelab VLAN. Source of
                       ``baromrelin``, ``tempinf``, ``humidityin``.
     WS90              7-in-1 on pergola roof, South/East. Wind, solar, UV,

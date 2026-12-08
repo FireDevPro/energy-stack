@@ -96,7 +96,7 @@ experiment is still the authoritative cost test. Code: [`tools/thermal_model/`](
 
 The Ecowitt room sensors were what was needed: they have been logging at 0.1°C
 all along. Model target `house_f` is the mean of ch2 (2F hall), ch3 (2F south
-bedroom) and the gateway (1F office). ch8 (presumed basement, 3.8°F cooler)
+bedroom) and the gateway (1F office). ch8 (basement, 3.8°F cooler)
 is not used as the target. Data traps (thermostat °C in `*_f` fields since the
 TCC cutover; the `indoor_temp_f` name collision) are listed in the tool README.
 
