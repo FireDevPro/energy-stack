@@ -304,6 +304,8 @@ services:
     environment:
       ECOWITT_LISTEN_PORT: 8088
       ECOWITT_SHADED_CHANNEL: ${ECOWITT_SHADED_CHANNEL:-}
+      # Relay each push to Home Assistant's Ecowitt webhook (blank = off).
+      ECOWITT_FORWARD_URL: ${ECOWITT_FORWARD_URL:-}
       INFLUXDB_URL: http://influxdb:8086
       INFLUXDB_TOKEN: ${INFLUXDB_INIT_ADMIN_TOKEN}
       INFLUXDB_ORG: ${INFLUXDB_INIT_ORG}

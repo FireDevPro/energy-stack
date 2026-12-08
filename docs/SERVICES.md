@@ -473,15 +473,20 @@ HTTP receiver for the Ecowitt GW1200 gateway's "Customized Server" upload. The G
 **Two-stream design (shaded canonical + sun comparator):** the WS90 7-in-1 sits in direct sun on the pergola — its onboard temp/RH (`tempf`/`humidity`) is a sun-exposure comparator, NOT canonical outdoor air temperature for meteorological work. A standalone WN31 on a WH31 channel, mounted in a UV-shielded enclosure on the shaded N/E wall, provides the canonical shaded reading. `ECOWITT_SHADED_CHANNEL` (1–8) tells the parser which channel is the shaded reference; without that env var set, the `outdoor_*` fields are not written — fail-loud rather than silently substituting sun data for shaded data.
 
 **Hardware in this deployment:**
-- GW1200B v1.4.7 — gateway, indoor (basement/utility room). Source of `tempinf`/`humidityin`/`baromrelin`.
+- GW1200B v1.4.9 (auto-updated from 1.4.7 on 2026-12-05) — gateway, indoor (basement/utility room), Wi-Fi at `192.168.20.141` on the homelab VLAN (MAC `10:20:BA:C4:65:8C`). Source of `tempinf`/`humidityin`/`baromrelin`. Its local web API (`http://192.168.20.141/get_ws_settings`) shows the live upload config without the app.
 - WS90 — 7-in-1 on pergola, S/E facing. Wind, solar, UV, piezo rain, lightning, AND onboard temp/RH (sun-exposed at `tempf`/`humidity`).
 - WN31 — multi-channel temp/RH on the shaded N/E wall under a UV shield. Dip switches 1–3 set channel 1–8 at the sensor; `ECOWITT_SHADED_CHANNEL` tells the parser which channel is canonical.
 
-**Gateway-side config** (WSView app → Weather Services → Customized): Protocol `Ecowitt`, Server `<pi-lab LAN IP>`, Path `/data/report/`, Port `8088`, Upload `60 seconds`.
+**Gateway-side config** (WSView app → Weather Services → Customized): Protocol `Ecowitt`, Server `192.168.20.10`, Path `/data/report/`, Port `8088`, Upload `60 seconds`.
+
+**One custom server only.** The gateway holds a single Ecowitt-protocol custom server. Entering a second receiver in the app *replaces* the Pi; it does not add one. That happened on 2026-12-05 19:10 CST when Home Assistant was entered there: ingest went dark until 2026-12-08 08:51 CST (no `ecowitt.weather` rows in that window). Home Assistant gets the data by relay instead (`ECOWITT_FORWARD_URL`, below).
+
+**Relay to Home Assistant.** With `ECOWITT_FORWARD_URL` set, every push that parses as gateway data is re-POSTed unchanged (same body and `Content-Type`) to that URL, Home Assistant's Ecowitt webhook at `192.168.1.29:8123`. A single background worker with a 10-push queue and 5 s timeout does the sending, so a slow or dead HA never delays the InfluxDB write or the reply to the gateway; when the queue is full, pushes are dropped for HA only. Logs `forward_failed` once when HA stops answering and `forward_recovered` (with the count of failed pushes) when it comes back. HA's webhook returns 200 even for an unknown webhook id, so a wrong id shows up only as HA entities not updating. The Pi already reaches HA on TCP 8123 (checked 2026-12-08); no firewall change was needed. Scanner junk that doesn't parse is never relayed.
 
 **Env:**
 - `ECOWITT_LISTEN_PORT` — TCP port to bind (default `8088`)
 - `ECOWITT_SHADED_CHANNEL` — WH31 channel (1–8) hosting the shaded reference sensor. When set, `outdoor_temp_f`/`rh_pct`/`dewpoint_f` are sourced from that channel. When unset, those fields are not written.
+- `ECOWITT_FORWARD_URL` — optional relay target, `http://<ha>:8123/api/webhook/<id>`. Lives only in the Pi's `.env` (and the SOPS backup): the webhook id is the only credential, and it is never logged in full. Blank = no relay.
 - `INFLUXDB_URL` (default `http://influxdb:8086`)
 - `INFLUXDB_TOKEN`, `INFLUXDB_ORG`, `INFLUXDB_BUCKET` — standard credentials
 
@@ -498,7 +503,9 @@ HTTP receiver for the Ecowitt GW1200 gateway's "Customized Server" upload. The G
 
 **Consumed by:** Controller Cockpit (`deploy/energy-stack/cockpit/backend/influx.py::query_outdoor_now` reads `ch1_*` for live outdoor display). Future bias-correction work pairs `ch1_temp_f` against NWS forecast for affine intercept+slope fit.
 
-**Healthcheck:** `/tmp/last_push_ok` marker.
+**Healthcheck:** `/tmp/last_push_ok` marker. Tracks gateway pushes only; the HA relay does not affect health.
+
+**Logs:** requests that aren't gateway data (`empty_payload`, `unknown_path`, `push_failed`) carry the sender's IP as `client`. Port 8088 drew WordPress/vBulletin exploit-scanner payloads in two one-hour bursts (2026-11-24, 2026-11-29) before the sender was logged.
 
 **Ports:** `8088` is bound on the host (not container-network-only) so the GW1200 on the LAN can reach it. No firewall changes — already allowed by the LAN→Homelab ZBF.
 
