@@ -239,23 +239,20 @@ Channel labels (`name` field) are pulled from the device itself via `Refoss.Conf
 | `refoss.channel` | `channel` (`em:1`..`em:18`), `name` | `power_w`, `voltage_v`, `current_a`, `power_factor`, `day_energy_kwh`, `day_ret_energy_kwh`, `week_energy_kwh`, `week_ret_energy_kwh`, `month_energy_kwh`, `month_ret_energy_kwh` |
 | `refoss.system` | (none) | `uptime_s`, `wifi_rssi_dbm`, `cfg_rev` |
 
-**Channel mapping** (Refoss app labels A/B/C ↔ InfluxDB `em:N` tag ↔ monitored circuit). The EM16P device exposes 18 channels; this household monitors 5:
+**Channel mapping** (InfluxDB `em:N` tag ↔ circuit, from the device's `name` labels as of 2026-11-19). All 18 channels are monitored. em:1 and em:7 are the two mains legs. The device's CT banks are A (em:1–6), B (em:7–12) and C (em:13–18, voltage-referenced to leg A), but a bank doesn't fix a circuit's physical leg: `em:14` is in bank C yet on leg B. The physical legs below were found from isolated 1-min load steps (`tools/thermal_model/loads.py`, `PHYSICAL_LEG`; em:15–18 are too steady to test and are assumed leg A).
 
-| Refoss app label | InfluxDB tag | Circuit | Spec role |
-|---|---|---|---|
-| A1 | `em:1` | Mains leg A (split-phase 240V) | mains-sanity subset `em:1 + em:7` per spec §10:420 |
-| B1 | `em:7` | Mains leg B (split-phase 240V) | mains-sanity subset |
-| A2 | `em:2` | HVAC compressor leg A (split-phase 240V) | HVAC analysis subset `em:2 + em:8 + em:9` per spec §4:121 |
-| B2 | `em:8` | HVAC compressor leg B (split-phase 240V) | HVAC analysis subset |
-| B3 | `em:9` | Furnace blower / control board (single-phase 120V) | HVAC analysis subset |
+| Physical leg | Channels |
+|---|---|
+| A | `em:1` Main Breaker (leg A), `em:2` Air Conditioning (leg A), `em:3` Washer/Dryer, `em:4` Family Room, `em:5` Master Bedroom, `em:6` Bar, `em:13` Basement Fridge/Freezer, `em:15` Bedrooms 3 & 4, `em:16` Primary Bath GFCI, `em:17` Primary Bedroom, `em:18` Dining Room |
+| B | `em:7` Main Breaker (leg B), `em:8` Air Conditioning (leg B), `em:9` Furnace (blower / control board), `em:10` Laundry Fridge, `em:11` Kitchen Fridge, `em:12` AV Rack, `em:14` Basement Micro/Fridge (bank C) |
 
-Other `em:N` channels are device-side capacity, not monitored for this study. The A/B/em:N gap (mains = `em:1 + em:7` rather than adjacent numbers) is because the Refoss EM16P puts A-side and B-side channels in different numeric bands — A1 and B1 are physically the two legs of the same split-phase breaker.
+HVAC analysis subset: `em:2 + em:8 + em:9` (spec §4:121). Mains sanity: `em:1 + em:7` (spec §10:420). About 41% of mains kWh runs through circuits with no CT, almost all of it on leg B: `python -m tools.thermal_model loads` reports it per leg, and `docs/THERMAL_MODEL_2026-11.md` § "Unmonitored load" has the analysis.
 
 **Critical: energy fields are bucketed, not lifetime totalizers.** `day_energy_kwh` resets at midnight, `week_energy_kwh` on Monday, `month_energy_kwh` on the 1st — inside the device. For monotonically-increasing cumulative kWh in Grafana, integrate `power_w` over time in Flux.
 
-**Whole-home aggregate:** firmware 3.1.8 returns empty `emmerge:N` rollups, so `em:1 + em:7` (the two split-phase mains) is the correct whole-home aggregate.
+**Whole-home aggregate:** firmware 3.1.8 (device on 3.1.12 since 2026-11-19, likely an OTA update; it rebooted 20:56 CST) returns empty `emmerge:N` rollups, so `em:1 + em:7` (the two split-phase mains) is the correct whole-home aggregate.
 
-**Polarity quirk:** `em:5` (Master Bedroom) and `em:14` (Basement Micro/Fridge) report negative power because the CT polarity is flipped on these B-phase circuits. Fix in the Refoss app by setting per-channel `factor=-1` — poller picks it up automatically on next cfg_rev change.
+**Polarity:** `em:18` (Dining Room) reads negative (84% of readings Nov 12–19 2026, PF −0.67, ~0.08 A): a reversed CT or one on a leg-B circuit. Fix in the Refoss app by setting the channel's `factor=-1`, or by moving the CT. The poller picks the change up on the next `cfg_rev` change. The earlier `em:5` / `em:14` negatives no longer occur (em:14 is a leg-B circuit on bank C, whose voltage reference Lc is wired to leg A; `factor: -1` is set on it in the device config, checked 2026-11-19).
 
 **Healthcheck:** `/tmp/last_poll_ok` marker.
 
@@ -476,15 +473,20 @@ HTTP receiver for the Ecowitt GW1200 gateway's "Customized Server" upload. The G
 **Two-stream design (shaded canonical + sun comparator):** the WS90 7-in-1 sits in direct sun on the pergola — its onboard temp/RH (`tempf`/`humidity`) is a sun-exposure comparator, NOT canonical outdoor air temperature for meteorological work. A standalone WN31 on a WH31 channel, mounted in a UV-shielded enclosure on the shaded N/E wall, provides the canonical shaded reading. `ECOWITT_SHADED_CHANNEL` (1–8) tells the parser which channel is the shaded reference; without that env var set, the `outdoor_*` fields are not written — fail-loud rather than silently substituting sun data for shaded data.
 
 **Hardware in this deployment:**
-- GW1200B v1.4.7 — gateway, indoor (basement/utility room). Source of `tempinf`/`humidityin`/`baromrelin`.
+- GW1200B v1.4.9 (auto-updated from 1.4.7 on 2026-12-05) — gateway, indoor (basement/utility room), Wi-Fi at `192.168.20.141` on the homelab VLAN (MAC `10:20:BA:C4:65:8C`). Source of `tempinf`/`humidityin`/`baromrelin`. Its local web API (`http://192.168.20.141/get_ws_settings`) shows the live upload config without the app.
 - WS90 — 7-in-1 on pergola, S/E facing. Wind, solar, UV, piezo rain, lightning, AND onboard temp/RH (sun-exposed at `tempf`/`humidity`).
 - WN31 — multi-channel temp/RH on the shaded N/E wall under a UV shield. Dip switches 1–3 set channel 1–8 at the sensor; `ECOWITT_SHADED_CHANNEL` tells the parser which channel is canonical.
 
-**Gateway-side config** (WSView app → Weather Services → Customized): Protocol `Ecowitt`, Server `<pi-lab LAN IP>`, Path `/data/report/`, Port `8088`, Upload `60 seconds`.
+**Gateway-side config** (WSView app → Weather Services → Customized): Protocol `Ecowitt`, Server `192.168.20.10`, Path `/data/report/`, Port `8088`, Upload `60 seconds`.
+
+**One custom server only.** The gateway holds a single Ecowitt-protocol custom server. Entering a second receiver in the app *replaces* the Pi; it does not add one. That happened on 2026-12-05 19:10 CST when Home Assistant was entered there: ingest went dark until 2026-12-08 08:51 CST (no `ecowitt.weather` rows in that window). Home Assistant gets the data by relay instead (`ECOWITT_FORWARD_URL`, below).
+
+**Relay to Home Assistant.** With `ECOWITT_FORWARD_URL` set, every push that parses as gateway data is re-POSTed unchanged (same body and `Content-Type`) to that URL, Home Assistant's Ecowitt webhook at `192.168.1.29:8123`. A single background worker with a 10-push queue and 5 s timeout does the sending, so a slow or dead HA never delays the InfluxDB write or the reply to the gateway; when the queue is full, pushes are dropped for HA only. Logs `forward_failed` once when HA stops answering and `forward_recovered` (with the count of failed pushes) when it comes back. HA's webhook returns 200 even for an unknown webhook id, so a wrong id shows up only as HA entities not updating. The Pi already reaches HA on TCP 8123 (checked 2026-12-08); no firewall change was needed. Scanner junk that doesn't parse is never relayed.
 
 **Env:**
 - `ECOWITT_LISTEN_PORT` — TCP port to bind (default `8088`)
 - `ECOWITT_SHADED_CHANNEL` — WH31 channel (1–8) hosting the shaded reference sensor. When set, `outdoor_temp_f`/`rh_pct`/`dewpoint_f` are sourced from that channel. When unset, those fields are not written.
+- `ECOWITT_FORWARD_URL` — optional relay target, `http://<ha>:8123/api/webhook/<id>`. Lives only in the Pi's `.env` (and the SOPS backup): the webhook id is the only credential, and it is never logged in full. Blank = no relay.
 - `INFLUXDB_URL` (default `http://influxdb:8086`)
 - `INFLUXDB_TOKEN`, `INFLUXDB_ORG`, `INFLUXDB_BUCKET` — standard credentials
 
@@ -501,7 +503,9 @@ HTTP receiver for the Ecowitt GW1200 gateway's "Customized Server" upload. The G
 
 **Consumed by:** Controller Cockpit (`deploy/energy-stack/cockpit/backend/influx.py::query_outdoor_now` reads `ch1_*` for live outdoor display). Future bias-correction work pairs `ch1_temp_f` against NWS forecast for affine intercept+slope fit.
 
-**Healthcheck:** `/tmp/last_push_ok` marker.
+**Healthcheck:** `/tmp/last_push_ok` marker. Tracks gateway pushes only; the HA relay does not affect health.
+
+**Logs:** requests that aren't gateway data (`empty_payload`, `unknown_path`, `push_failed`) carry the sender's IP as `client`. Port 8088 drew WordPress/vBulletin exploit-scanner payloads in two one-hour bursts (2026-11-24, 2026-11-29) before the sender was logged.
 
 **Ports:** `8088` is bound on the host (not container-network-only) so the GW1200 on the LAN can reach it. No firewall changes — already allowed by the LAN→Homelab ZBF.
 
