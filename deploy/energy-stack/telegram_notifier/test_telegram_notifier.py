@@ -14,8 +14,11 @@ Run from this directory:
 """
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+import aiohttp
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
@@ -24,7 +27,13 @@ import pytest
 from . import app
 from .app import (
     Alert,
+    COMED_SILENT_TOL_MIN,
+    Config,
+    FeedOutageTracker,
     PJM_FEED_SLAS,
+    PriceSpikeTracker,
+    post_intake,
+    check_comed_feed,
     check_controller_down,
     check_device_status_failures,
     check_pjm_feed_failures,
@@ -219,27 +228,378 @@ def test_config_mute_prefixes_default_empty(monkeypatch):
     assert app.Config.from_env().alert_mute_prefixes == ()
 
 
+def test_daily_summary_loop_exits_immediately_when_summary_hour_negative():
+    import asyncio
+    cfg = MagicMock(summary_hour=-1)
+    stop = asyncio.Event()
+    # Never-set stop event: without the disable guard this would sleep until
+    # the next summary hour. It must return at once with no query/send.
+    asyncio.run(asyncio.wait_for(
+        app.daily_summary_loop(cfg, None, ZoneInfo("America/Chicago"), stop), timeout=2))
+
+
 # ---- check_price_spike ----------------------------------------------------
 
 
-def test_check_price_spike_no_rows_no_alert(monkeypatch):
+
+# ---- price spikes: episodes, not readings ----------------------------------
+#
+# Chris's ruling (2026-10-20): the spike alerts stay (he sheds load on them), but
+# one per episode event, not one per 5-minute price. Start when the price
+# crosses the threshold, one more when it climbs through a band, one when it
+# has been under the threshold for two consecutive readings. All pass through
+# to Chris (lane "chris"); the Chief does not reason over them.
+
+T0 = datetime(2026, 10, 20, 15, 0, tzinfo=timezone.utc)
+
+
+def T() -> PriceSpikeTracker:
+    return PriceSpikeTracker(threshold_c=20, bands_c=(30, 40), end_readings=2)
+
+
+def at(minutes: int) -> datetime:
+    return T0 + timedelta(minutes=minutes)
+
+
+def test_tracker_start_once_then_silent():
+    t = T()
+    a = t.update(24.0, at(0))
+    assert [x.lane for x in a] == ["chris"]
+    assert a[0].key.startswith("price_spike:start:")
+    assert "24.0" in a[0].title
+    assert t.update(27.0, at(5)) == []          # a wandering price is the same episode
+    assert t.update(21.3, at(10)) == []
+
+
+def test_tracker_bands_fire_once_each_in_order():
+    t = T()
+    t.update(24.0, at(0))
+    a = t.update(45.0, at(5))
+    assert [x.key.split(":")[2] for x in a] == ["30", "40"]
+    assert all(x.lane == "chris" for x in a)
+    assert t.update(46.0, at(10)) == []
+
+
+def test_tracker_one_reading_dip_is_not_an_end():
+    t = T()
+    t.update(24.0, at(0))
+    assert t.update(18.0, at(5)) == []
+    assert t.update(25.0, at(10)) == []         # still the same episode, no new start
+
+
+def test_tracker_end_after_two_below_with_duration_and_peak():
+    t = T()
+    t.update(24.0, at(0))
+    t.update(34.0, at(5))
+    assert t.update(18.0, at(95)) == []
+    a = t.update(8.1, at(100))
+    assert len(a) == 1
+    assert a[0].severity == "ok"
+    assert "1h40m" in a[0].text and "34.0" in a[0].text
+    assert "8.1" in a[0].title
+    assert a[0].key.startswith("price_spike:end:")
+    b = t.update(24.0, at(105))
+    assert b[0].key.startswith("price_spike:start:")   # a new episode
+
+
+def test_tracker_none_is_ignored():
+    assert T().update(None, at(0)) == []
+
+
+def test_fresh_tracker_above_threshold_starts():
+    # a restart mid-episode loses state and emits one more start; never a silent miss
+    assert len(T().update(21.0, at(0))) == 1
+
+
+def test_tracker_threshold_is_inclusive():
+    assert len(T().update(20.0, at(0))) == 1
+    assert T().update(19.9, at(0)) == []
+
+
+def test_check_price_spike_feeds_tracker(monkeypatch):
+    monkeypatch.setattr(app, "fetch_one", lambda q, f: [{"_value": 20.0}])
+    t = T()
+    assert len(check_price_spike(MagicMock(), "energy", t, at(0))) == 1
     monkeypatch.setattr(app, "fetch_one", lambda q, f: [])
-    assert check_price_spike(MagicMock(), "energy", threshold_c=20) == []
+    assert check_price_spike(MagicMock(), "energy", t, at(5)) == []
+    monkeypatch.setattr(app, "fetch_one", lambda q, f: [{"_value": None}])
+    assert check_price_spike(MagicMock(), "energy", t, at(10)) == []
 
 
-def test_check_price_spike_below_threshold_no_alert(monkeypatch):
-    monkeypatch.setattr(app, "fetch_one",
-                        lambda q, f: [{"_value": 19.9}])
-    assert check_price_spike(MagicMock(), "energy", threshold_c=20) == []
+
+async def test_tracker_alerts_survive_a_failed_post_and_a_raising_check(monkeypatch):
+    """Review 2026-10-20: the tracker mutates state before the post, so a start whose post
+    fails (intake restarting) or a tick whose later check raises must still reach Chris
+    next tick. The loop keeps tracker alerts pending until they post."""
+    import asyncio
+    posted: list[str] = []
+    attempts = {"n": 0}
+
+    async def fake_post(cfg: Config, alert: Alert) -> bool:
+        attempts["n"] += 1
+        if attempts["n"] <= 2:          # tick 1: the start fails to post; tick 2: a later check raises
+            return False
+        posted.append(alert.key)
+        return True
+
+    monkeypatch.setattr(app, "post_intake", fake_post)
+    for name in ("check_poller_silence", "check_controller_down", "check_fridge_anomalies",
+                 "check_pjm_feed_freshness", "check_pjm_feed_failures", "check_comed_feed"):
+        monkeypatch.setattr(app, name, lambda *a, **k: [])
+    ticks = {"n": 0}
+
+    def device_check(*a: Any, **k: Any) -> list[Alert]:
+        ticks["n"] += 1
+        if ticks["n"] == 2:
+            raise RuntimeError("influx hiccup")
+        return []
+
+    monkeypatch.setattr(app, "check_device_status_failures", device_check)
+    prices = iter([24.0, 24.0, 24.0, 24.0])
+    monkeypatch.setattr(app, "fetch_one", lambda q, f: [{"_value": next(prices, 24.0)}])
+    stop = asyncio.Event()
+    cfg = _cfg(alert_check_interval_s=1)
+    task = asyncio.create_task(app.alert_loop(cfg, MagicMock(), stop))
+    await asyncio.sleep(3.5)
+    stop.set()
+    await task
+    starts = [k for k in posted if k.startswith("price_spike:start:")]
+    assert len(starts) == 1, posted            # the one start reached the intake, exactly once
+
+# ---- ComEd feed outage: one down, one back (Chris, 2026-10-21) --------------
+
+OUTAGE_LAST_GOOD = datetime(2026, 10, 21, 17, 8, tzinfo=timezone.utc)    # 12:08 PM CDT, last poll_ok
+OUTAGE_RESUMED = datetime(2026, 10, 22, 2, 16, tzinfo=timezone.utc)      # 9:16 PM CDT, first poll_ok after
 
 
-def test_check_price_spike_at_threshold_fires(monkeypatch):
-    """Threshold is inclusive — exactly-at fires."""
-    monkeypatch.setattr(app, "fetch_one",
-                        lambda q, f: [{"_value": 20.0}])
-    alerts = check_price_spike(MagicMock(), "energy", threshold_c=20)
-    assert len(alerts) == 1
-    assert "20.0" in alerts[0].text
+def F() -> FeedOutageTracker:
+    return FeedOutageTracker("comed-poller", "ComEd price feed", COMED_SILENT_TOL_MIN, CHICAGO)
+
+
+def test_feed_outage_replay_of_2026_10_21_is_exactly_two_alerts():
+    """The real outage: 18 re-rings under two wordings and no recovery. Replayed at the 5-min tick
+    with measurement_last_write's 3-hour look-back (None after it), it is one down and one back."""
+    t = F()
+    out: list[tuple[datetime, Alert]] = []
+    tick = OUTAGE_LAST_GOOD + timedelta(seconds=30)
+    while tick < OUTAGE_RESUMED + timedelta(minutes=30):
+        if tick >= OUTAGE_RESUMED:
+            last = tick - timedelta(seconds=20)
+        elif tick - OUTAGE_LAST_GOOD <= timedelta(hours=3):
+            last = OUTAGE_LAST_GOOD
+        else:
+            last = None
+        out.extend((tick, a) for a in t.update(last, tick))
+        tick += timedelta(minutes=5)
+    assert [(a.severity, a.title) for _, a in out] == [
+        ("warn", "ComEd price feed down (comed-poller)"),
+        ("ok", "ComEd price feed back (comed-poller)"),
+    ]
+    (down_at, down), (back_at, back) = out
+    assert down.key == back.key == "silent:comed-poller"
+    assert down.lane == back.lane == "chief" and down.kind == back.kind == "alert"
+    assert down_at == OUTAGE_LAST_GOOD + timedelta(minutes=25, seconds=30)    # first tick past 25 min
+    assert down.text.startswith("No data for 26 min (tolerance 25 min); last data 2026-10-21 12:08 CDT.")
+    assert back_at - OUTAGE_RESUMED < timedelta(minutes=5)                     # first tick after it resumed
+    assert "silent from 2026-10-21 12:08 CDT, about 9h" in back.text
+
+
+def test_feed_outage_tolerance_is_exclusive_and_fresh_is_quiet():
+    t, now = F(), OUTAGE_LAST_GOOD
+    assert t.update(now - timedelta(minutes=COMED_SILENT_TOL_MIN), now) == []
+    assert t.update(now - timedelta(seconds=10), now) == []                    # healthy, never down: no "back"
+    assert len(t.update(now - timedelta(minutes=COMED_SILENT_TOL_MIN, seconds=1), now)) == 1
+
+
+def test_feed_outage_flap_is_a_new_outage():
+    t, now = F(), OUTAGE_LAST_GOOD
+    sev = [a.severity for a in t.update(now - timedelta(minutes=30), now)]
+    sev += [a.severity for a in t.update(now, now)]
+    sev += [a.severity for a in t.update(now, now + timedelta(minutes=40))]
+    sev += [a.severity for a in t.update(now + timedelta(minutes=45), now + timedelta(minutes=46))]
+    assert sev == ["warn", "ok", "warn", "ok"]
+
+
+def test_feed_outage_restart_mid_outage_emits_one_down_and_an_honest_back():
+    """A restart loses state; past the look-back the down cannot name the start, and neither can the back."""
+    t = F()
+    down = t.update(None, OUTAGE_RESUMED - timedelta(hours=1))
+    assert [a.severity for a in down] == ["warn"]
+    assert "3-hour look-back" in down[0].text
+    assert t.update(None, OUTAGE_RESUMED - timedelta(minutes=30)) == []
+    back = t.update(OUTAGE_RESUMED, OUTAGE_RESUMED + timedelta(minutes=2))
+    assert [a.severity for a in back] == ["ok"]
+    assert "newest point 2026-10-21 21:16 CDT" in back[0].text and "began before" in back[0].text
+
+
+def test_check_comed_feed_reads_comed_prices_and_a_failed_query_moves_nothing(monkeypatch):
+    t = F()
+    seen: list[str] = []
+
+    def stale(q: Any, flux: str) -> list[dict[str, Any]]:
+        seen.append(flux)
+        return [{"_time": OUTAGE_LAST_GOOD}]
+
+    monkeypatch.setattr(app, "fetch_one", stale)
+    assert [a.severity for a in check_comed_feed(MagicMock(), "energy", t, OUTAGE_LAST_GOOD + timedelta(hours=1))] == ["warn"]
+    assert 'r._measurement == "comed.prices"' in seen[0]
+
+    def boom(q: Any, flux: str) -> list[dict[str, Any]]:
+        raise RuntimeError("influx down")
+
+    monkeypatch.setattr(app, "fetch_one", boom)
+    with pytest.raises(RuntimeError):
+        check_comed_feed(MagicMock(), "energy", t, OUTAGE_RESUMED)
+    assert t.down is True                                                      # an Influx hiccup is not a recovery
+
+
+def test_check_poller_silence_leaves_comed_to_its_outage_tracker(monkeypatch):
+    monkeypatch.setattr(app, "poller_last_writes",
+                        lambda q, b: _last_writes(stale_minutes_ago={"comed-poller": 600, "eagle-poller": 11}))
+    assert [a.key for a in check_poller_silence(MagicMock(), "energy", threshold_min=10)] == ["silent:eagle-poller"]
+    monkeypatch.setattr(app, "poller_last_writes", lambda q, b: _last_writes(missing_pollers=["comed-poller"]))
+    assert check_poller_silence(MagicMock(), "energy", threshold_min=10) == []
+
+
+async def _run_loop_with_comed(monkeypatch: pytest.MonkeyPatch, emits: list[list[Alert]], **cfg_over: Any) -> list[tuple[str, str]]:
+    import asyncio
+    posted: list[tuple[str, str]] = []
+
+    async def fake_post(cfg: Config, alert: Alert) -> bool:
+        posted.append((alert.key, alert.severity))
+        return True
+
+    monkeypatch.setattr(app, "post_intake", fake_post)
+    for name in ("check_price_spike", "check_poller_silence", "check_device_status_failures",
+                 "check_controller_down", "check_fridge_anomalies", "check_pjm_feed_freshness",
+                 "check_pjm_feed_failures"):
+        monkeypatch.setattr(app, name, lambda *a, **k: [])
+    seq = iter(emits)
+    monkeypatch.setattr(app, "check_comed_feed", lambda q, b, tracker, now: next(seq, []))
+    stop = asyncio.Event()
+    task = asyncio.create_task(app.alert_loop(_cfg(alert_check_interval_s=1, **cfg_over), MagicMock(), stop))
+    await asyncio.sleep(1.5)
+    stop.set()
+    await task
+    return posted
+
+
+async def test_alert_loop_short_outage_posts_down_and_back_inside_the_dedupe_window(monkeypatch):
+    down = Alert(key="silent:comed-poller", severity="warn", title="ComEd price feed down (comed-poller)", text="d")
+    back = Alert(key="silent:comed-poller", severity="ok", title="ComEd price feed back (comed-poller)", text="b")
+    posted = await _run_loop_with_comed(monkeypatch, [[down], [back]])
+    assert posted == [("silent:comed-poller", "warn"), ("silent:comed-poller", "ok")]
+
+
+async def test_alert_loop_mute_prefix_still_silences_the_comed_feed(monkeypatch):
+    down = Alert(key="silent:comed-poller", severity="warn", title="t", text="d")
+    posted = await _run_loop_with_comed(monkeypatch, [[down]], alert_mute_prefixes=("silent:comed-poller",))
+    assert posted == []
+
+
+# ---- the intake is the only destination ------------------------------------
+
+_BASE_CFG = Config(intake_url="http://intake.test/alert", summary_hour=8, alert_check_interval_s=300,
+                   poller_silent_min=10, price_spike_threshold_c=20.0, price_spike_bands_c=(30.0, 40.0),
+                   price_spike_end_readings=2, alert_dedupe_min=30, alert_mute_prefixes=(),
+                   tz_name="America/Chicago", influx_url="http://influx", influx_token="t",
+                   influx_org="o", influx_bucket="energy")
+
+
+def _cfg(**over: Any) -> Config:
+    return dataclasses.replace(_BASE_CFG, **over)
+
+
+class _FakeResp:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+    async def text(self) -> str:
+        return ""
+
+    async def __aenter__(self) -> "_FakeResp":
+        return self
+
+    async def __aexit__(self, *a: Any) -> None:
+        return None
+
+
+class _FakeSession:
+    posted: list[tuple[str, dict[str, Any]]] = []
+    status = 200
+
+    def __init__(self, *a: Any, **k: Any) -> None:
+        pass
+
+    async def __aenter__(self) -> "_FakeSession":
+        return self
+
+    async def __aexit__(self, *a: Any) -> None:
+        return None
+
+    def post(self, url: str, json: dict[str, Any], timeout: Any = None) -> _FakeResp:
+        _FakeSession.posted.append((url, json))
+        return _FakeResp(_FakeSession.status)
+
+
+async def test_post_intake_payload(monkeypatch):
+    _FakeSession.posted.clear()
+    _FakeSession.status = 200
+    monkeypatch.setattr(aiohttp, "ClientSession", _FakeSession)
+    ok = await post_intake(_cfg(), Alert(key="price_spike:start:x", text="Defer big loads if possible.",
+                                         title="ComEd price spike: 24.0¢/kWh", lane="chris", severity="warn"))
+    assert ok is True
+    url, body = _FakeSession.posted[0]
+    assert url == "http://intake.test/alert"
+    assert body["source"] == "energy" and body["lane_hint"] == "chris" and body["severity"] == "warn"
+    assert body["title"] == "ComEd price spike: 24.0¢/kWh" and body["body"] == "Defer big loads if possible."
+    assert body["dedupe_key"] == "price_spike:start:x" and body["html"] is False and body["kind"] == "alert"
+
+
+async def test_post_intake_defaults_title_to_first_line_and_reports_failure(monkeypatch):
+    _FakeSession.posted.clear()
+    _FakeSession.status = 500
+    monkeypatch.setattr(aiohttp, "ClientSession", _FakeSession)
+    ok = await post_intake(_cfg(), Alert(key="silent:eagle-poller", text="eagle-poller silent 12 min\nlast write 14:02"))
+    assert ok is False
+    _, body = _FakeSession.posted[0]
+    assert body["title"] == "eagle-poller silent 12 min" and body["lane_hint"] == "chief"
+
+
+async def test_alert_loop_posts_by_lane_and_keeps_failed_keys(monkeypatch):
+    import asyncio
+    posted: list[dict[str, Any]] = []
+    fail_first = {"n": 0}
+
+    async def fake_post(cfg: Config, alert: Alert) -> bool:
+        posted.append({"key": alert.key, "lane": alert.lane})
+        fail_first["n"] += 1
+        return fail_first["n"] != 1          # the first post fails, the rest succeed
+
+    monkeypatch.setattr(app, "post_intake", fake_post)
+    for name in ("check_poller_silence", "check_device_status_failures", "check_controller_down",
+                 "check_fridge_anomalies", "check_pjm_feed_freshness", "check_pjm_feed_failures",
+                 "check_comed_feed"):
+        monkeypatch.setattr(app, name, lambda *a, **k: [])
+    monkeypatch.setattr(app, "check_poller_silence", lambda *a, **k: [Alert(key="silent:x", text="x silent")])
+    spike_once = iter([[Alert(key="price_spike:start:s", text="d", title="t", lane="chris")]])   # a tracker emits a start once
+    monkeypatch.setattr(app, "check_price_spike", lambda q, b, tracker, now: next(spike_once, []))
+    stop = asyncio.Event()
+    cfg = _cfg(alert_check_interval_s=1)
+
+    async def run_two_ticks() -> None:
+        task = asyncio.create_task(app.alert_loop(cfg, MagicMock(), stop))
+        await asyncio.sleep(1.5)
+        stop.set()
+        await task
+
+    await run_two_ticks()
+    lanes = [(p["key"], p["lane"]) for p in posted]
+    assert ("silent:x", "chief") in lanes and ("price_spike:start:s", "chris") in lanes
+    # tick 1: the start (pending first) fails to post, the chief alert posts; tick 2: the start posts,
+    # the chief alert is inside its dedupe window. Two attempts for the start, one for the chief alert.
+    assert lanes.count(("price_spike:start:s", "chris")) == 2
+    assert lanes.count(("silent:x", "chief")) == 1
 
 
 # ---- poller_last_writes ---------------------------------------------------
@@ -303,22 +663,6 @@ def test_poller_last_writes_returns_none_when_no_rows(monkeypatch: pytest.Monkey
     result = poller_last_writes(MagicMock(), "energy")
     for poller, ts in result.items():
         assert ts is None, f"{poller} got {ts}, expected None"
-
-
-def test_check_price_spike_well_above_threshold_fires(monkeypatch):
-    monkeypatch.setattr(app, "fetch_one",
-                        lambda q, f: [{"_value": 47.5}])
-    alerts = check_price_spike(MagicMock(), "energy", threshold_c=20)
-    assert len(alerts) == 1
-    assert alerts[0].key == "price_spike:47"
-    assert "47.5" in alerts[0].text
-
-
-def test_check_price_spike_null_value_no_alert(monkeypatch):
-    """If the row exists but _value is None, don't crash."""
-    monkeypatch.setattr(app, "fetch_one",
-                        lambda q, f: [{"_value": None}])
-    assert check_price_spike(MagicMock(), "energy", threshold_c=20) == []
 
 
 # ---- check_pjm_feed_freshness ---------------------------------------------

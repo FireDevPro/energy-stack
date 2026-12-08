@@ -28,11 +28,11 @@ Docker Compose project running on Pi-lab (`192.168.20.10`) — InfluxDB + Grafan
 | `hvac-scheduler` | Price-reactive comfort controller (comfort baseline + warm-only RTP drift); device writes via stubbed `ThermostatClient` seam | — | [SERVICES.md#hvac-scheduler](../../docs/SERVICES.md#hvac-scheduler) |
 | `hvac-scheduler-watchdog` | Out-of-band controller-liveness beacon (writes `hvac.heartbeat controller_alive=false` when no `hvac.arm_mode` row appears in 10 min) | — | [SERVICES.md#hvac-scheduler-watchdog](../../docs/SERVICES.md#hvac-scheduler-watchdog) |
 | `thermostat-poller` | Continuous 10-min thermostat reads (stubbed `ThermostatClient` seam) + override detection | — | [SERVICES.md#thermostat-poller](../../docs/SERVICES.md#thermostat-poller) |
-| `haven-ingest` | HAVEN cloud API poller → `haven.indoor` + `haven.outdoor` (5-min cadence) | — | [SERVICES.md#haven-ingest](../../docs/SERVICES.md#haven-ingest) |
+| `haven-ingest` | HAVEN Central Air Monitor local HTTP API poller → `haven.indoor` (5-min cadence) | — | [SERVICES.md#haven-ingest](../../docs/SERVICES.md#haven-ingest) |
 | `ecowitt-ingest` | GW1200 push receiver: WN31 shaded → `ch1_*` (canonical analysis field per spec §6) + gateway alias `outdoor_*` (descriptive), WS90 sun → `ws90_*` + wind/solar/rain, 60-s cadence | 8088 | [SERVICES.md#ecowitt-ingest](../../docs/SERVICES.md#ecowitt-ingest) |
 | `influx-init` | One-shot: provisions `energy-longterm` bucket + 1-min downsample task | — | [SERVICES.md#influx-init](../../docs/SERVICES.md#influx-init) |
-| `telegram-notifier` | Daily 8 AM summary + 5-min alert checker | — | [SERVICES.md#telegram-notifier](../../docs/SERVICES.md#telegram-notifier) |
-| `loki` | Log storage (7-day retention) | 3100 | [SERVICES.md#loki--promtail](../../docs/SERVICES.md#loki--promtail) |
+| `telegram-notifier` | Daily 8 AM summary + 5-min alert checker; posts to the Chief's alert intake (pi-lab:4014), not Telegram, since 2026-10-20; price spikes are episode alerts (start / band / end) | — | [SERVICES.md#telegram-notifier](../../docs/SERVICES.md#telegram-notifier) |
+| `loki` | Debug log store (7-day retention; read on demand, no service depends on it) | 3100 | [SERVICES.md#loki--promtail](../../docs/SERVICES.md#loki--promtail) |
 | `promtail` | Container log shipper → Loki | — | [SERVICES.md#loki--promtail](../../docs/SERVICES.md#loki--promtail) |
 | `mosquitto` | MQTT broker for ComfortNet pipeline (TLS, profile=mqtt) | 8883 | [COMFORTNET_USE_CASES.md](../../docs/COMFORTNET_USE_CASES.md) · [comfortnet repo](https://github.com/Promithius-DR/comfortnet) |
 | `mosquitto-init` | Generates broker password file from env vars (one-shot) | — | [COMFORTNET_USE_CASES.md](../../docs/COMFORTNET_USE_CASES.md) · [comfortnet repo](https://github.com/Promithius-DR/comfortnet) |
@@ -70,6 +70,7 @@ The deploy pipeline depends on Tailscale; the operational surface is small but w
 - **Per-deploy audit**: every job leaves a connection-event trail in <https://login.tailscale.com/admin/machines> (look at the ephemeral `github-actions-*` node) and the corresponding GitHub Actions run. Time-aligned across both surfaces.
 - **Kill-switch**: rotate the OAuth client at <https://login.tailscale.com/admin/settings/oauth>. The Tailscale side is single-rotation; the new client secret then needs updating in GitHub repo secrets. All in-flight deploys finish; all future deploys fail until the secret is updated.
 - **SOC integration (optional)**: Tailscale supports streaming network + audit logs as JSON to Splunk/Datadog/Mezmo/S3. Configure at <https://login.tailscale.com/admin/logs>. Not currently wired into our SOC pipeline; documented here as the path when we are.
+- **Activity profile (read before any "unused service" cleanup)**: `tailscaled` on Pi-lab is idle except for the 60-120 s a deploy takes, a few times a month. Zero tailnet traffic for weeks is the expected state, not evidence of disuse. On 2026-10-10 a network audit read "no activity + nothing documented on the host" as unused and purged it; every `deploy/**` merge then failed at "Verify reachability" until it was reinstalled on 2026-10-20. The host now carries `/etc/tailscale/README-PURPOSE.md` and a `/etc/motd` line pointing here. Reinstall recipe if it ever happens again: `curl -fsSL https://tailscale.com/install.sh | sh`, then `tailscale up --ssh --advertise-tags=tag:server --hostname=pi-lab`; if the node comes up as `pi-lab-1`, delete the stale `pi-lab` machine in the admin console and rename, because the workflow's `PI_HOST` is `pi-lab`.
 
 ## First-time bootstrap (Pi-lab)
 
@@ -179,7 +180,7 @@ The wrapper invokes mypy per-target (each service in `service_dirs`, plus `cockp
 |---|---|---|
 | 8086 | InfluxDB API + UI | Trusted VLAN 10 (ZBF: Trusted→Homelab), Pi-lab localhost |
 | 3000 | Grafana UI | Trusted VLAN 10 (ZBF: Trusted→Homelab), Pi-lab localhost |
-| 3100 | Loki (Grafana + cockpit query it via container network) | Reachable on the homelab 192.168.20.x subnet (used by the workstation dev cockpit per `cockpit/.env.example`) + Pi-lab localhost |
+| 3100 | Loki (ad-hoc debug queries; Grafana reads it via container network when its profile is up) | Reachable on the homelab 192.168.20.x subnet + Pi-lab localhost |
 | 8088 | ecowitt-ingest HTTP receiver | LAN — GW1200B pushes here every 60 s |
 | 8765 | cockpit (Controller Cockpit UI + API) | Trusted VLAN 10 (ZBF: Trusted→Homelab), Pi-lab localhost |
 
@@ -241,7 +242,6 @@ Opens in `$EDITOR` with values decrypted; re-encrypts on save.
 | `grafana_data` | grafana | Dashboards (only modifications; provisioned dashboards are read-only mounts), users, alerts state |
 | `hvac_scheduler_data` | hvac-scheduler | `/data/overrides.json` (manual / vacation overrides). (`/data/director_token.json` was the Control4 token of the retired pyControl4 path — no longer written behind the `ThermostatClient` seam.) |
 | `thermostat_poller_data` | thermostat-poller | (`/data/director_token.json` was its own Control4 token under the retired pyControl4 path — no longer written behind the `ThermostatClient` seam.) |
-| `haven_ingest_data` | haven-ingest | `/data/haven_token.json` (path overridable via `HAVEN_TOKEN_FILE`) — HAVEN Auth0 refresh token, rotates on every refresh and persisted across restarts |
 | `loki_data` | loki | Log chunks (7-day retention configured in `loki/loki-config.yml`) |
 | `promtail_positions` | promtail | Cursor positions per container log file (avoids re-shipping after restart) |
 
