@@ -162,6 +162,44 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
     removes the bias, but its CI is then the widest of all.
   - It also switches the controller 60 times a season.
 
+## Decisions so far (2026-12-08)
+
+| Item | Decision |
+|---|---|
+| Structure | 2027 primary experiment (reported) + 2028 follow-up (reported with the cross-year comparison). Both OSF-registered; 2028 declared in the 2027 registration |
+| Comparator | Designed original 4-period schedule (see below); typical home = model-based secondary |
+| Blocks | **7-day**, switch Mon 00:00 CT; exclude day 1 (cost/energy) or days 1–2 (temperature/comfort); 2-day sensitivity for all |
+| Arm B release / rebound | No change unless the model shows a clear gain before the freeze |
+| Control path | TCC cloud through 2028; local control after the follow-up |
+| Capacity protection | Proposed: shared protocol in **both** arms on flagged days, flag days kept in the analysis (see below). Pending sign-off |
+| Sensors to add before arm 1 | Attic, 1F living room, supply air; second CT set under investigation |
+
+## Capacity protection as a shared protocol (proposal)
+
+The capacity charge is set by ~10 hours a year, which fall wherever the calendar
+puts them, so the A/B design can't test it. Running it in both arms keeps it out
+of the comparison. Excluding the flag days instead would remove **58% of the
+controller's effect** (13 days carry $49 of $85) and halve the z-score
+(2.63 → 1.31).
+
+Simulated on 2026 with the original Arm A. Protocol on flagged weekdays:
+72.5°F 3am–1pm, program 1–3pm, 79.7°F (26.5°C) 3–6pm, then the program.
+
+| | Season $ | HVAC kW in the 10 capacity hours | h > 80°F |
+|---|---|---|---|
+| A | $354 | 0.09 | 0 |
+| B | $269 | 0.39 | 10 |
+| A + protocol | $341 | 0.00 | 0 |
+| B + protocol | $268 | 0.00 | 11 |
+
+- **A/B with the protocol in both arms:** effect −$73, 95% CI ±$55, z 2.59.
+  Without it: −$85, ±$63, z 2.66.
+- **The controller can push cooling into capacity hours.** It does so when
+  released holds recover at 4–5pm. The protocol prevents that.
+- **Value:** about $116 a year per kW removed from the capacity hours (billing
+  factors, loss factor 1.05). The model under-predicts hot-afternoon load by
+  ~30%, so the real kW and value are likely higher than shown.
+
 ## Comparator decision (2026-12-08)
 
 **Arm A is a well-designed schedule, not a "typical home".** The study is
