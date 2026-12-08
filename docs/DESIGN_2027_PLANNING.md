@@ -146,9 +146,21 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
 4. **Frame it as estimation, not a pass/fail test.** This was already the
    archived design's stance. Expected one-season 95% CI: about ±$60–90 for the
    current program, ±$55–75 for the 3-period.
-   - If the 3-period program is Arm A, plan for **two seasons** or accept a CI
-     wider than the likely effect.
-5. **Calendar:** first arm Mon 2027-05-31.
+5. **Two-year structure (decided 2026-12-08):** 2027 is the primary
+   experiment, reported on its own. 2028 is a follow-up, reported together
+   with the comparison between the two years.
+   - **The 2027 registration declares the 2028 follow-up and the pooled
+     two-year analysis now.** The pooled estimate (about ±$47–67 with the
+     current program, from the tables above) and the year-to-year comparison
+     are then planned, not post hoc.
+   - **2028 gets its own OSF registration before its first arm.** Anything
+     learned in 2027 is stated there as a change.
+   - **Keep the Arm A program, controller config, block design and estimator
+     identical across both years**, so the years can be compared. A change
+     between years would confound the replication with the change.
+   - A 2027 CI that crosses zero would not end the study. It is the first of
+     two planned estimates.
+6. **Calendar:** first arm Mon 2027-05-31.
    - Jun – Sep holds about 17–18 weekly blocks.
    - Running into October adds little, since the controller rarely acts.
 
