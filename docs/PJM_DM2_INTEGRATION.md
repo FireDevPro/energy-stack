@@ -103,11 +103,21 @@ Timestamp: `forecast_datetime_beginning_ept` converted to UTC. **Note**: a singl
 
 ### `pjm.metered_load`
 
-One point per hour per zone. Tagged `zone` (`CE` for ComEd), `load_area`, `is_verified`.
+One point per hour per zone (`CE` for ComEd, `RTO` for the PJM aggregate). Tagged `zone` and `load_area`.
 
 | Field | Type | Notes |
 |---|---|---|
 | `mw` | float | Hourly metered load |
+| `is_verified` | bool | PJM's verification flag (since 2026-12-08; a tag before that) |
+
+**Validation (since 2026-12-08).** Each response is checked before writing:
+- `mw` must be numeric and in range: CE 5–30 GW, RTO 50–250 GW, the same bounds as `scripts/scrape_pjm_5cp_pdf.py`.
+- The row's `zone` must match the requested one.
+- An hour returned more than once is dropped entirely.
+
+Rows that pass are still written. The feed attempt is then recorded as `success=false` (`ImplausibleRowsError`) in `pjm.feed_status`, and telegram-notifier's PJM feed-failure check alerts on it.
+
+Why: between June and October 2026, PJM briefly served "verified" `zone=RTO` rows of 2.9–39.7 GW (real RTO load is ~70–165 GW) on 19 days, and later withdrew them. Because `is_verified` was a tag, each one landed as a parallel series that later fetches never overwrote. The 448 rows were deleted on 2026-12-08, and the older tagged history was rewritten into the current schema.
 
 ### `pjm.peak_forecast_rto`
 

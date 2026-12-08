@@ -66,7 +66,7 @@ Single-node InfluxDB 2.7. Bootstraps org/bucket/admin user **only on first run**
 | `pjm.lmp_rt_hourly` | pjm-dm2-poller | real-time hourly LMP for ComEd zonal pnode — tagged `pnode_id`, `pnode_name`, `zone`. Scheduled at 12:00 CT (rt_hrl_lmps feed). |
 | `pjm.inst_load` | pjm-dm2-poller | 5-min instantaneous load, both scopes (`area=COMED` from `inst_load` feed + `area=PJM RTO` from `inst_load_rto`) — retained as 5CP telemetry |
 | `pjm.load_forecast` | pjm-dm2-poller | 7-day load forecast for `forecast_area=COMED` — tagged `evaluated_at_iso` so revisions stay distinct |
-| `pjm.metered_load` | pjm-dm2-poller | weekly hrl_load_metered for `zone=CE` — tagged `is_verified` |
+| `pjm.metered_load` | pjm-dm2-poller | hourly hrl_load_metered (5-day lookback) for `zone=CE` and `zone=RTO`; tags `zone`, `load_area`; fields `mw`, `is_verified` (bool). Range-checked before write; see [PJM_DM2_INTEGRATION.md](PJM_DM2_INTEGRATION.md#pjmmetered_load) |
 | `pjm.peak_forecast_rto` | pjm-dm2-poller | RTO peak-day forecast (cooling season only) |
 | `pjm.nspl_zonal` | pjm-dm2-poller | annual NSPL for `zone=COMED` |
 | `pjm.coincident_peak` | `scrape_pjm_5cp_pdf.py` (annual cron) | tagged `summer_year`, `peak_rank` |
