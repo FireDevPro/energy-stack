@@ -215,3 +215,62 @@ async def test_timeout_twice_is_poll_failed(
     assert msgs.count("poll_retry") == 1
     assert msgs.count("poll_failed") == 1
     assert "poll_ok" not in msgs
+
+
+# ---- Failed cycle (e.g. InfluxDB down at boot): retry soon, back off ---------
+
+
+def test_next_wait_backs_off_from_a_minute_to_the_poll_interval() -> None:
+    waits = [poller.next_wait_s(n, 600.0) for n in range(7)]
+    assert waits == [600.0, 60.0, 120.0, 240.0, 480.0, 600.0, 600.0]
+    assert poller.next_wait_s(1, 30.0) == 30.0
+
+
+class _RefusingThenOkWriteApi(_FakeWriteApi):
+    def __init__(self, refusals: int) -> None:
+        super().__init__()
+        self.refusals = refusals
+
+    def write(self, bucket: str, record: Any) -> None:
+        if self.refusals > 0:
+            self.refusals -= 1
+            raise ConnectionRefusedError("[Errno 111] Connection refused")
+        super().write(bucket, record)
+
+
+async def test_write_refused_at_boot_is_retried_without_waiting_a_full_interval(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The 2026-12-08 reboot: the first write hit a not-yet-listening InfluxDB
+    and the next attempt waited 10 min. It must come back on the short retry."""
+    cfg = _cfg()
+    fake_influx = _FakeInflux()
+    fake_influx.write_api_obj = _RefusingThenOkWriteApi(refusals=1)
+    marker = tmp_path / "last_poll_ok"
+    monkeypatch.setattr(poller, "InfluxDBClient", lambda **_: fake_influx)
+    monkeypatch.setattr(poller, "HEALTH_MARKER", marker)
+    monkeypatch.setattr(poller, "FAILED_CYCLE_RETRY_S", 0.01)
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+
+    async def fake_read(c4: Any) -> dict[str, Any]:
+        return dict(_SNAP)
+
+    monkeypatch.setattr(poller, "read_snapshot", fake_read)
+
+    task = asyncio.ensure_future(poller.main_async(cfg))
+    for _ in range(300):
+        if fake_influx.write_api_obj.records:
+            break
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(fake_influx.write_api_obj.records) == 1
+    assert marker.exists()
+    recs = [json.loads(l) for l in capsys.readouterr().out.splitlines() if l.strip()]
+    failed = [r for r in recs if r["msg"] == "poll_failed"]
+    assert len(failed) == 1 and failed[0]["retry_in_s"] == 0.01
+    assert any(r["msg"] == "poll_ok" for r in recs)
