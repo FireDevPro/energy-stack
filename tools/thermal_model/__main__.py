@@ -6,7 +6,6 @@ import json
 from dataclasses import asdict
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from . import controller_sim as ctl
@@ -276,15 +275,12 @@ def cmd_pjm(w: pd.DataFrame) -> None:
                   f"top 10% of days hold {d.spike_pm_h.nlargest(int(len(d) * 0.1)).sum() / d.spike_pm_h.sum():.0%} of them")
             print(r["flags"].round(2).to_string())
             cp = r["cp"]
-            print("\n== estimated 2026 capacity hours: 5 PJM RTO + 5 ComEd-zone daily peaks, weekdays, NERC holidays out")
+            print("\n== 2026 capacity hours: PJM 5CP (official if in Influx) + 5 ComEd-zone daily peaks (all days)")
             print(cp.assign(hour=cp["hour"].dt.strftime("%a %m-%d %H:00")).round(2).to_string(index=False))
             avg = float(cp.house_kw_measured.mean())
             print(f"10-hour mean house load {avg:.2f} kW (HVAC {cp.hvac_kw_measured.mean():.2f}, other "
                   f"{(cp.house_kw_measured - cp.hvac_kw_measured).mean():.2f}); PJM-5 {cp[cp.set == 'RTO'].house_kw_measured.mean():.2f}, "
                   f"ComEd-5 {cp[cp.set == 'CE'].house_kw_measured.mean():.2f}")
-            alt = pjm.capacity_hours(exclude_july3=True)
-            mains = pjm.house_mains_hourly()
-            print(f"  with Fri Jul 3 excluded as a holiday: 10-hour mean {np.mean([mains.get(t) for t in alt.hour]):.2f} kW")
             print(f"billed kW = Capacity PLC x {pjm.BILLED_FACTOR:.4f}; today's {pjm.PLC_KW_NOW} billed kW "
                   f"-> Capacity PLC {pjm.PLC_KW_NOW / pjm.BILLED_FACTOR:.2f} kW")
             for k, v in pjm.projected_billed_kw(avg).items():
