@@ -23,7 +23,8 @@ onboard sensor and we capture that as the sun comparator. Both streams land
 in the same measurement, distinguished by field name.
 
 Hardware in this deployment:
-    GW1200B v1.4.7    gateway, indoor (basement / utility room). Source of
+    GW1200B v1.4.9    gateway, indoor (basement / utility room), Wi-Fi at
+                      192.168.20.141 on the homelab VLAN. Source of
                       ``baromrelin``, ``tempinf``, ``humidityin``.
     WS90              7-in-1 on pergola roof, South/East. Wind, solar, UV,
                       piezo rain, lightning, AND its onboard temp/RH (sun-
@@ -46,6 +47,11 @@ Gateway-side config (WSView app → Weather Services → Customized):
     Path:      /data/report/
     Port:      8088
     Upload:    60 seconds
+
+    The gateway has ONE Ecowitt-protocol custom server. Entering a second
+    receiver (e.g. Home Assistant) in the app REPLACES this one; it does not
+    add to it. That is how ingest went dark on 2026-12-05. To feed a second
+    receiver, set ECOWITT_FORWARD_URL and this service relays each push.
 
 Schema written (single measurement ``ecowitt.weather``):
     tag    gateway          GW1200 PASSKEY (stable per-device id)
@@ -113,6 +119,15 @@ Environment variables:
                             analysis source. Either path is "fail loud" --
                             consumers to surface the gap rather than silently
                             using the WS90 sun reading as canonical.
+    ECOWITT_FORWARD_URL     optional. When set, every accepted gateway push is
+                            re-POSTed unchanged (same body, same Content-Type)
+                            to this URL, e.g. Home Assistant's Ecowitt webhook
+                            http://<ha>:8123/api/webhook/<id>. Runs on a
+                            background thread with a bounded queue and short
+                            timeout, so a slow or dead receiver never delays
+                            the InfluxDB write or the reply to the gateway.
+                            Treat the URL as a secret (the webhook id is the
+                            only credential); it is never logged in full.
     INFLUXDB_URL            default http://influxdb:8086
     INFLUXDB_TOKEN          required
     INFLUXDB_ORG            required
@@ -123,6 +138,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 import signal
 import sys
 import threading
@@ -131,7 +147,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request, urlopen
 
 from influxdb_client import InfluxDBClient, Point, WritePrecision  # type: ignore[attr-defined]  # stubs lack __all__
 from influxdb_client.client.write_api import SYNCHRONOUS
@@ -154,6 +171,7 @@ class Config:
     influx_token: str
     influx_org: str
     influx_bucket: str
+    forward_url: str | None = None
 
     @staticmethod
     def from_env() -> "Config":
@@ -178,6 +196,14 @@ class Config:
                 log("error", "shaded_channel_out_of_range", value=shaded_channel)
                 sys.exit(2)
 
+        forward_url = os.environ.get("ECOWITT_FORWARD_URL", "").strip() or None
+        if forward_url is not None:
+            parts = urlsplit(forward_url)
+            if parts.scheme not in ("http", "https") or not parts.netloc:
+                # Log only the scheme: a malformed URL may still hold the webhook id.
+                log("error", "invalid_forward_url", scheme=parts.scheme)
+                sys.exit(2)
+
         return Config(
             listen_port=int(os.environ.get("ECOWITT_LISTEN_PORT", "8088")),
             shaded_channel=shaded_channel,
@@ -185,7 +211,89 @@ class Config:
             influx_token=required("INFLUXDB_TOKEN"),
             influx_org=required("INFLUXDB_ORG"),
             influx_bucket=required("INFLUXDB_BUCKET"),
+            forward_url=forward_url,
         )
+
+
+def _http_post(url: str, body: bytes, content_type: str, timeout: float) -> int:
+    req = Request(url, data=body, headers={"Content-Type": content_type}, method="POST")
+    with urlopen(req, timeout=timeout) as resp:  # noqa: S310  # scheme validated in Config
+        status: int = resp.status
+        return status
+
+
+class Forwarder:
+    """Relays accepted gateway pushes, unchanged, to a second receiver.
+
+    One daemon worker drains a bounded queue. ``submit`` never blocks: when the
+    queue is full (receiver down or slow) the push is dropped for the second
+    receiver only. Failures are logged on the healthy->failing transition and
+    again on recovery, not once a minute for the length of an outage.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        timeout: float = 5.0,
+        maxsize: int = 10,
+        post: Any = _http_post,
+    ) -> None:
+        self.url = url
+        self.host = urlsplit(url).netloc  # loggable; the path holds the webhook id
+        self.timeout = timeout
+        self._post = post
+        self._q: queue.Queue[tuple[bytes, str] | None] = queue.Queue(maxsize=maxsize)
+        self._healthy = True
+        self._failures = 0
+        self._dropped = 0
+        self._thread = threading.Thread(target=self._run, name="forwarder", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        try:
+            self._q.put(None, timeout=timeout)
+        except queue.Full:
+            return  # daemon thread; process exit ends it
+        self._thread.join(timeout=timeout)
+
+    def submit(self, body: bytes, content_type: str) -> None:
+        try:
+            self._q.put_nowait((body, content_type))
+        except queue.Full:
+            self._dropped += 1
+            if self._dropped == 1 or self._dropped % 60 == 0:
+                log("warning", "forward_dropped", host=self.host, dropped=self._dropped)
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            self.send(*item)
+
+    def send(self, body: bytes, content_type: str) -> bool:
+        error: str | None = None
+        try:
+            status = self._post(self.url, body, content_type, self.timeout)
+            if not 200 <= status < 300:
+                error = f"HTTP {status}"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+
+        if error is None:
+            if not self._healthy:
+                log("info", "forward_recovered", host=self.host, failed_pushes=self._failures)
+            self._healthy = True
+            self._failures = 0
+            return True
+
+        self._failures += 1
+        if self._healthy:
+            log("warning", "forward_failed", host=self.host, error=error)
+        self._healthy = False
+        return False
 
 
 # Magnus formula coefficients (WMO / Alduchov-Eskridge 1996). Inputs in °C, RH in %.
@@ -340,6 +448,7 @@ class _Handler(BaseHTTPRequestHandler):
     bucket: str = ""
     org: str = ""
     shaded_channel: int | None = None
+    forwarder: Forwarder | None = None
 
     def log_message(self, fmt: str, *args: Any) -> None:  # silence default stderr noise
         return
@@ -368,6 +477,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         if not (self.path.startswith("/data/report") or self.path == "/"):
+            log("warning", "unknown_path", client=self.client_address[0], path=self.path)
             self._bad(404, "not found")
             return
         try:
@@ -378,9 +488,23 @@ class _Handler(BaseHTTPRequestHandler):
 
             point = build_point(form, self.shaded_channel)
             if point is None:
-                log("warning", "empty_payload", path=self.path, keys=list(form.keys()))
+                log(
+                    "warning",
+                    "empty_payload",
+                    client=self.client_address[0],
+                    path=self.path,
+                    keys=list(form.keys()),
+                )
                 self._ok()
                 return
+
+            # Forward before the InfluxDB write so an Influx outage doesn't
+            # starve the second receiver. submit() never blocks.
+            if self.forwarder is not None:
+                self.forwarder.submit(
+                    raw,
+                    self.headers.get("Content-Type") or "application/x-www-form-urlencoded",
+                )
 
             self.write_api.write(bucket=self.bucket, org=self.org, record=point)
             HEALTH_MARKER.touch()
@@ -393,12 +517,22 @@ class _Handler(BaseHTTPRequestHandler):
             )
             self._ok()
         except Exception as exc:
-            log("error", "push_failed", error=str(exc), error_type=type(exc).__name__)
+            log(
+                "error",
+                "push_failed",
+                client=self.client_address[0],
+                error=str(exc),
+                error_type=type(exc).__name__,
+            )
             self._bad(500, "ingest error")
 
 
 def make_handler(
-    write_api: Any, bucket: str, org: str, shaded_channel: int | None
+    write_api: Any,
+    bucket: str,
+    org: str,
+    shaded_channel: int | None,
+    forwarder: Forwarder | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class Bound(_Handler):
         pass
@@ -407,6 +541,7 @@ def make_handler(
     Bound.bucket = bucket
     Bound.org = org
     Bound.shaded_channel = shaded_channel
+    Bound.forwarder = forwarder
     return Bound
 
 
@@ -418,6 +553,7 @@ def main() -> None:
         port=cfg.listen_port,
         shaded_channel=cfg.shaded_channel,
         bucket=cfg.influx_bucket,
+        forward_host=urlsplit(cfg.forward_url).netloc if cfg.forward_url else None,
     )
     if cfg.shaded_channel is None:
         log(
@@ -430,7 +566,13 @@ def main() -> None:
     client = InfluxDBClient(url=cfg.influx_url, token=cfg.influx_token, org=cfg.influx_org)
     write_api = client.write_api(write_options=SYNCHRONOUS)
 
-    handler = make_handler(write_api, cfg.influx_bucket, cfg.influx_org, cfg.shaded_channel)
+    forwarder = Forwarder(cfg.forward_url) if cfg.forward_url else None
+    if forwarder is not None:
+        forwarder.start()
+
+    handler = make_handler(
+        write_api, cfg.influx_bucket, cfg.influx_org, cfg.shaded_channel, forwarder
+    )
     server = ThreadingHTTPServer(("0.0.0.0", cfg.listen_port), handler)
 
     stop_event = threading.Event()
@@ -448,6 +590,8 @@ def main() -> None:
         server.serve_forever()
     finally:
         server.server_close()
+        if forwarder is not None:
+            forwarder.stop()
         write_api.close()  # type: ignore[no-untyped-call]  # influxdb_client stubs lack close annotation
         client.close()  # type: ignore[no-untyped-call]  # influxdb_client stubs lack close annotation
         log("info", "stopped")
