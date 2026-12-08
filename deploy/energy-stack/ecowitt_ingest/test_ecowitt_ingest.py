@@ -1,9 +1,16 @@
 """Unit tests for the Ecowitt push receiver."""
 from __future__ import annotations
 
+import json
 import math
+import queue
+import threading
+import time
+import urllib.request
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlencode
 
 import pytest
 
@@ -376,3 +383,207 @@ def test_config_shaded_channel_out_of_range_exits(monkeypatch):
     monkeypatch.setenv("INFLUXDB_BUCKET", "x")
     with pytest.raises(SystemExit):
         app.Config.from_env()
+
+
+def test_config_forward_url_unset(monkeypatch):
+    monkeypatch.delenv("ECOWITT_FORWARD_URL", raising=False)
+    monkeypatch.setenv("INFLUXDB_TOKEN", "x")
+    monkeypatch.setenv("INFLUXDB_ORG", "x")
+    monkeypatch.setenv("INFLUXDB_BUCKET", "x")
+    assert app.Config.from_env().forward_url is None
+
+
+def test_config_forward_url_blank_is_unset(monkeypatch):
+    monkeypatch.setenv("ECOWITT_FORWARD_URL", "  ")
+    monkeypatch.setenv("INFLUXDB_TOKEN", "x")
+    monkeypatch.setenv("INFLUXDB_ORG", "x")
+    monkeypatch.setenv("INFLUXDB_BUCKET", "x")
+    assert app.Config.from_env().forward_url is None
+
+
+def test_config_forward_url_set(monkeypatch):
+    url = "http://192.168.1.29:8123/api/webhook/abc"
+    monkeypatch.setenv("ECOWITT_FORWARD_URL", url)
+    monkeypatch.setenv("INFLUXDB_TOKEN", "x")
+    monkeypatch.setenv("INFLUXDB_ORG", "x")
+    monkeypatch.setenv("INFLUXDB_BUCKET", "x")
+    assert app.Config.from_env().forward_url == url
+
+
+@pytest.mark.parametrize("bad", ["192.168.1.29:8123/api/webhook/abc", "ftp://h/x", "http://"])
+def test_config_forward_url_invalid_exits(monkeypatch, capsys, bad):
+    monkeypatch.setenv("ECOWITT_FORWARD_URL", bad)
+    monkeypatch.setenv("INFLUXDB_TOKEN", "x")
+    monkeypatch.setenv("INFLUXDB_ORG", "x")
+    monkeypatch.setenv("INFLUXDB_BUCKET", "x")
+    with pytest.raises(SystemExit):
+        app.Config.from_env()
+    assert "abc" not in capsys.readouterr().out  # webhook id never logged
+
+
+# ---- Forwarder ----
+
+_SECRET_URL = "http://ha.local:8123/api/webhook/SECRETID"
+
+
+def _logs(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+
+
+def test_forwarder_send_success_passes_body_and_content_type():
+    calls = []
+
+    def post(url, body, ct, timeout):
+        calls.append((url, body, ct, timeout))
+        return 200
+
+    fw = app.Forwarder(_SECRET_URL, timeout=3.0, post=post)
+    assert fw.send(b"a=1&b=2", "application/x-www-form-urlencoded") is True
+    assert calls == [(_SECRET_URL, b"a=1&b=2", "application/x-www-form-urlencoded", 3.0)]
+
+
+def test_forwarder_logs_failure_once_then_recovery(capsys):
+    results: list[Any] = [OSError("refused"), OSError("refused"), 500, 200, 200]
+
+    def post(url, body, ct, timeout):
+        r = results.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    fw = app.Forwarder(_SECRET_URL, post=post)
+    outcomes = [fw.send(b"x", "t") for _ in range(5)]
+    assert outcomes == [False, False, False, True, True]
+
+    logs = _logs(capsys)
+    assert [r["msg"] for r in logs] == ["forward_failed", "forward_recovered"]
+    assert logs[0]["host"] == "ha.local:8123"
+    assert "refused" in logs[0]["error"]
+    assert logs[1]["failed_pushes"] == 3
+    assert all("SECRETID" not in json.dumps(r) for r in logs)
+
+
+def test_forwarder_non_2xx_is_failure(capsys):
+    fw = app.Forwarder(_SECRET_URL, post=lambda *a: 404)
+    assert fw.send(b"x", "t") is False
+    assert _logs(capsys)[0]["error"] == "HTTP 404"
+
+
+def test_forwarder_submit_drops_when_queue_full(capsys):
+    fw = app.Forwarder(_SECRET_URL, maxsize=2, post=lambda *a: 200)  # worker not started
+    for _ in range(3):
+        fw.submit(b"x", "t")
+    logs = _logs(capsys)
+    assert [r["msg"] for r in logs] == ["forward_dropped"]
+    assert logs[0]["dropped"] == 1
+
+
+# ---- end to end: gateway -> receiver -> InfluxDB stub + forwarded copy ----
+
+class _FakeWriteApi:
+    def __init__(self) -> None:
+        self.points: list[Any] = []
+
+    def write(self, bucket: str, org: str, record: Any) -> None:
+        self.points.append(record)
+
+
+def _serve(handler: type[BaseHTTPRequestHandler]) -> tuple[ThreadingHTTPServer, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _post(url: str, body: bytes, ct: str = "application/x-www-form-urlencoded") -> int:
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": ct}, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        status: int = resp.status
+        return status
+
+
+def _fake_ha(delay: float = 0.0) -> tuple[ThreadingHTTPServer, str, "queue.Queue[tuple[str, bytes, str]]"]:
+    got: queue.Queue[tuple[str, bytes, str]] = queue.Queue()
+
+    class HA(BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            time.sleep(delay)
+            got.put((self.path, body, self.headers["Content-Type"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server, base = _serve(HA)
+    return server, base, got
+
+
+def test_end_to_end_push_written_and_forwarded_verbatim():
+    ha, ha_base, got = _fake_ha()
+    fw = app.Forwarder(f"{ha_base}/api/webhook/SECRETID")
+    fw.start()
+    wa = _FakeWriteApi()
+    rx, rx_base = _serve(app.make_handler(wa, "b", "o", None, fw))
+    try:
+        body = urlencode(_payload_with_shaded_and_sun()).encode()
+        assert _post(f"{rx_base}/data/report/", body) == 200
+        path, fwd_body, ct = got.get(timeout=5)
+        assert path == "/api/webhook/SECRETID"
+        assert fwd_body == body
+        assert ct == "application/x-www-form-urlencoded"
+        assert len(wa.points) == 1
+    finally:
+        fw.stop()
+        rx.shutdown()
+        ha.shutdown()
+
+
+def test_end_to_end_slow_receiver_does_not_delay_gateway_reply():
+    ha, ha_base, got = _fake_ha(delay=2.0)
+    fw = app.Forwarder(f"{ha_base}/api/webhook/x")
+    fw.start()
+    wa = _FakeWriteApi()
+    rx, rx_base = _serve(app.make_handler(wa, "b", "o", None, fw))
+    try:
+        body = urlencode(_payload_with_shaded_and_sun()).encode()
+        t0 = time.monotonic()
+        assert _post(f"{rx_base}/data/report/", body) == 200
+        assert time.monotonic() - t0 < 1.0
+        assert len(wa.points) == 1
+        assert got.get(timeout=5)[1] == body  # still delivered, just later
+    finally:
+        fw.stop()
+        rx.shutdown()
+        ha.shutdown()
+
+
+def test_end_to_end_junk_not_forwarded_and_client_logged(capsys):
+    ha, ha_base, got = _fake_ha()
+    fw = app.Forwarder(f"{ha_base}/api/webhook/x")
+    fw.start()
+    wa = _FakeWriteApi()
+    rx, rx_base = _serve(app.make_handler(wa, "b", "o", None, fw))
+    try:
+        assert _post(f"{rx_base}/", b"wpvivid_action=x&wpvivid_content=y") == 200
+        time.sleep(0.3)
+        assert got.empty()
+        assert wa.points == []
+        warn = [r for r in _logs(capsys) if r["msg"] == "empty_payload"]
+        assert warn and warn[0]["client"] == "127.0.0.1"
+    finally:
+        fw.stop()
+        rx.shutdown()
+        ha.shutdown()
+
+
+def test_no_forwarder_still_writes():
+    wa = _FakeWriteApi()
+    rx, rx_base = _serve(app.make_handler(wa, "b", "o", None))
+    try:
+        body = urlencode(_payload_with_shaded_and_sun()).encode()
+        assert _post(f"{rx_base}/data/report/", body) == 200
+        assert len(wa.points) == 1
+    finally:
+        rx.shutdown()

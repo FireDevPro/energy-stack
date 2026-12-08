@@ -23,7 +23,7 @@ Per-service reference for the energy-stack Docker Compose project. Companion to 
 - [hvac-scheduler](#hvac-scheduler) — rev 4 spike-only controller (warm-only timed holds on RTP spikes; device program is the baseline; device-owned safety)
 - [hvac-scheduler-watchdog](#hvac-scheduler-watchdog) — out-of-band controller-liveness beacon (`hvac.heartbeat`)
 - [thermostat-poller](#thermostat-poller) — continuous thermostat reads
-- [haven-ingest](#haven-ingest) — HAVEN IAQ cloud API poller
+- [haven-ingest](#haven-ingest) — HAVEN Central Air Monitor local API poller
 - [ecowitt-ingest](#ecowitt-ingest) — Ecowitt GW1200 push receiver (`ecowitt.weather`)
 - [telegram-notifier](#telegram-notifier) — daily summary + alert checker
 - [loki & promtail](#loki--promtail) — debug log store (read on demand; no service depends on it)
@@ -66,7 +66,7 @@ Single-node InfluxDB 2.7. Bootstraps org/bucket/admin user **only on first run**
 | `pjm.lmp_rt_hourly` | pjm-dm2-poller | real-time hourly LMP for ComEd zonal pnode — tagged `pnode_id`, `pnode_name`, `zone`. Scheduled at 12:00 CT (rt_hrl_lmps feed). |
 | `pjm.inst_load` | pjm-dm2-poller | 5-min instantaneous load, both scopes (`area=COMED` from `inst_load` feed + `area=PJM RTO` from `inst_load_rto`) — retained as 5CP telemetry |
 | `pjm.load_forecast` | pjm-dm2-poller | 7-day load forecast for `forecast_area=COMED` — tagged `evaluated_at_iso` so revisions stay distinct |
-| `pjm.metered_load` | pjm-dm2-poller | weekly hrl_load_metered for `zone=CE` — tagged `is_verified` |
+| `pjm.metered_load` | pjm-dm2-poller | hourly hrl_load_metered (5-day lookback) for `zone=CE` and `zone=RTO`; tags `zone`, `load_area`; fields `mw`, `is_verified` (bool). Range-checked before write; see [PJM_DM2_INTEGRATION.md](PJM_DM2_INTEGRATION.md#pjmmetered_load) |
 | `pjm.peak_forecast_rto` | pjm-dm2-poller | RTO peak-day forecast (cooling season only) |
 | `pjm.nspl_zonal` | pjm-dm2-poller | annual NSPL for `zone=COMED` |
 | `pjm.coincident_peak` | `scrape_pjm_5cp_pdf.py` (annual cron) | tagged `summer_year`, `peak_rank` |
@@ -78,14 +78,14 @@ Single-node InfluxDB 2.7. Bootstraps org/bucket/admin user **only on first run**
 | `hvac.heartbeat` | hvac-scheduler-watchdog | field `controller_alive` (only `false` is ever written — no-news-is-good-news; absence of recent rows says nothing about liveness, the canonical signal is recent `hvac.arm_mode`) |
 | `hvac.thermostat` | thermostat-poller | continuous 10-min thermostat state |
 | `ecowitt.weather` | ecowitt-ingest | tag `gateway` (GW1200 PASSKEY). Field families: **canonical analysis source per spec §6** is `ch1_temp_f` / `ch1_rh_pct` / `ch1_dewpoint_f` (the paired WN31 channel; ch1 is the shaded N/E-wall sensor by Chris's wiring). Gateway also writes a descriptive alias `outdoor_temp_f` / `outdoor_rh_pct` / `outdoor_dewpoint_f` mirroring the configured shaded channel when `ECOWITT_SHADED_CHANNEL` is set — descriptive only, NOT consumed by the analysis weather vector. WS90 sun-exposed comparator + wind/solar/UV/rain (`ws90_temp_f`/`rh_pct`/`dewpoint_f`, `wind_mph`, `solar_wm2`, `rain_*_in`, etc.); GW1200 internal (`indoor_temp_f`, `indoor_rh_pct`, `baro_abs_inhg`, `pressure_inhg`). Plus `ch{N}_temp_f`/`rh_pct`/`dewpoint_f` for any other paired WH31 channels. |
-| `haven.indoor` | haven-ingest | tagged `device_id`; temp/RH/tVOC continuous, PM2.5/airflow CFM flow-dependent |
-| `haven.outdoor` | haven-ingest | tagged `station_id`; outdoor station readings |
+| `haven.indoor` | haven-ingest | tagged `device_id`; a return-duct sensor, so its readings describe house air only while the blower runs (see [haven-ingest](#haven-ingest)) |
+| `haven.outdoor` | — | tagged `station_id`; HAVEN cloud outdoor station; not written since 2026-11-18 (history only) |
 | `comed.bill` | `parse_comed_bill.py` (manual) | one point per bill |
 | `comed.bill_lineitems` | `parse_comed_bill.py` (manual) | full GL breakdown |
 | `hvac.comfortnet` | telegraf MQTT consumer | live (May 2026); fields `cool_actual_pct`, `heat_actual_pct`, `fan_actual_pct`, `blower_cfm`, `dehumidify_actual_pct` flowing from the Pi-3B publisher |
 | `telegram.alerts` | telegram-notifier | dedupe state for fired alerts |
 
-**Legacy measurements still present in the `energy` bucket** (not actively written; documented here so they don't surprise an operator running `schema.measurements`): `sense.device`, `sense.realtime`, `sense.trend` (sense-poller retired April 2026); `haven.airquality` (CSV-watcher predecessor of haven-ingest, retired mid-May 2026); `mqtt_consumer` (telegraf default measurement name from an earlier config); `hvac.overrides` (thermostat-poller override detection retired at the rev 4 cutover, July 2026 — manual holds are first-class operator action now; the `tools/log_override.py` annotation script was deleted in the 2026-07-06 repo cleanup); `hvac.switch_event`, `hvac.input_feed_health` (rev 3 scheduler measurements; writers deleted at the rev 4 cutover); `hvac.decisions`, `hvac.precool_window`, `hvac.5cp_state` (day-type/precool/5CP writers removed in the June 2026 demolition). No new writes occur to any of these.
+**Legacy measurements still present in the `energy` bucket** (not actively written; documented here so they don't surprise an operator running `schema.measurements`): `sense.device`, `sense.realtime`, `sense.trend` (sense-poller retired April 2026); `haven.airquality` (CSV-watcher predecessor of haven-ingest, retired mid-May 2026); `haven.outdoor` (HAVEN cloud outdoor station, writer removed 2026-11-18 when haven-ingest moved to the monitor's local API); `mqtt_consumer` (telegraf default measurement name from an earlier config); `hvac.overrides` (thermostat-poller override detection retired at the rev 4 cutover, July 2026 — manual holds are first-class operator action now; the `tools/log_override.py` annotation script was deleted in the 2026-07-06 repo cleanup); `hvac.switch_event`, `hvac.input_feed_health` (rev 3 scheduler measurements; writers deleted at the rev 4 cutover); `hvac.decisions`, `hvac.precool_window`, `hvac.5cp_state` (day-type/precool/5CP writers removed in the June 2026 demolition). No new writes occur to any of these.
 
 **Operations:**
 
@@ -239,23 +239,20 @@ Channel labels (`name` field) are pulled from the device itself via `Refoss.Conf
 | `refoss.channel` | `channel` (`em:1`..`em:18`), `name` | `power_w`, `voltage_v`, `current_a`, `power_factor`, `day_energy_kwh`, `day_ret_energy_kwh`, `week_energy_kwh`, `week_ret_energy_kwh`, `month_energy_kwh`, `month_ret_energy_kwh` |
 | `refoss.system` | (none) | `uptime_s`, `wifi_rssi_dbm`, `cfg_rev` |
 
-**Channel mapping** (Refoss app labels A/B/C ↔ InfluxDB `em:N` tag ↔ monitored circuit). The EM16P device exposes 18 channels; this household monitors 5:
+**Channel mapping** (InfluxDB `em:N` tag ↔ circuit, from the device's `name` labels as of 2026-11-19). All 18 channels are monitored. em:1 and em:7 are the two mains legs. The device's CT banks are A (em:1–6), B (em:7–12) and C (em:13–18, voltage-referenced to leg A), but a bank doesn't fix a circuit's physical leg: `em:14` is in bank C yet on leg B. The physical legs below were found from isolated 1-min load steps (`tools/thermal_model/loads.py`, `PHYSICAL_LEG`; em:15–18 are too steady to test and are assumed leg A).
 
-| Refoss app label | InfluxDB tag | Circuit | Spec role |
-|---|---|---|---|
-| A1 | `em:1` | Mains leg A (split-phase 240V) | mains-sanity subset `em:1 + em:7` per spec §10:420 |
-| B1 | `em:7` | Mains leg B (split-phase 240V) | mains-sanity subset |
-| A2 | `em:2` | HVAC compressor leg A (split-phase 240V) | HVAC analysis subset `em:2 + em:8 + em:9` per spec §4:121 |
-| B2 | `em:8` | HVAC compressor leg B (split-phase 240V) | HVAC analysis subset |
-| B3 | `em:9` | Furnace blower / control board (single-phase 120V) | HVAC analysis subset |
+| Physical leg | Channels |
+|---|---|
+| A | `em:1` Main Breaker (leg A), `em:2` Air Conditioning (leg A), `em:3` Washer/Dryer, `em:4` Family Room, `em:5` Master Bedroom, `em:6` Bar, `em:13` Basement Fridge/Freezer, `em:15` Bedrooms 3 & 4, `em:16` Primary Bath GFCI, `em:17` Primary Bedroom, `em:18` Dining Room |
+| B | `em:7` Main Breaker (leg B), `em:8` Air Conditioning (leg B), `em:9` Furnace (blower / control board), `em:10` Laundry Fridge, `em:11` Kitchen Fridge, `em:12` AV Rack, `em:14` Basement Micro/Fridge (bank C) |
 
-Other `em:N` channels are device-side capacity, not monitored for this study. The A/B/em:N gap (mains = `em:1 + em:7` rather than adjacent numbers) is because the Refoss EM16P puts A-side and B-side channels in different numeric bands — A1 and B1 are physically the two legs of the same split-phase breaker.
+HVAC analysis subset: `em:2 + em:8 + em:9` (spec §4:121). Mains sanity: `em:1 + em:7` (spec §10:420). About 41% of mains kWh runs through circuits with no CT, almost all of it on leg B: `python -m tools.thermal_model loads` reports it per leg, and `docs/THERMAL_MODEL_2026-11.md` § "Unmonitored load" has the analysis.
 
 **Critical: energy fields are bucketed, not lifetime totalizers.** `day_energy_kwh` resets at midnight, `week_energy_kwh` on Monday, `month_energy_kwh` on the 1st — inside the device. For monotonically-increasing cumulative kWh in Grafana, integrate `power_w` over time in Flux.
 
-**Whole-home aggregate:** firmware 3.1.8 returns empty `emmerge:N` rollups, so `em:1 + em:7` (the two split-phase mains) is the correct whole-home aggregate.
+**Whole-home aggregate:** firmware 3.1.8 (device on 3.1.12 since 2026-11-19, likely an OTA update; it rebooted 20:56 CST) returns empty `emmerge:N` rollups, so `em:1 + em:7` (the two split-phase mains) is the correct whole-home aggregate.
 
-**Polarity quirk:** `em:5` (Master Bedroom) and `em:14` (Basement Micro/Fridge) report negative power because the CT polarity is flipped on these B-phase circuits. Fix in the Refoss app by setting per-channel `factor=-1` — poller picks it up automatically on next cfg_rev change.
+**Polarity:** `em:18` (Dining Room) reads negative (84% of readings Nov 12–19 2026, PF −0.67, ~0.08 A): a reversed CT or one on a leg-B circuit. Fix in the Refoss app by setting the channel's `factor=-1`, or by moving the CT. The poller picks the change up on the next `cfg_rev` change. The earlier `em:5` / `em:14` negatives no longer occur (em:14 is a leg-B circuit on bank C, whose voltage reference Lc is wired to leg A; `factor: -1` is set on it in the device config, checked 2026-11-19).
 
 **Healthcheck:** `/tmp/last_poll_ok` marker.
 
@@ -436,38 +433,43 @@ Override detection (`hvac.overrides`) was **retired at the rev 4 cutover** (July
 
 ## haven-ingest
 
-Build: `./haven-ingest` · Cycle: `HAVEN_POLL_INTERVAL` (default 300 s = 5 min) · Volume: `haven_ingest_data` (`/data`)
+Build: `./haven_ingest` · Cycle: `HAVEN_POLL_INTERVAL` (default 300 s = 5 min) · No volume
 
-Polls the official HAVEN Pro API at `https://havenapi.tzoa.io` every 5 minutes for one indoor device + paired outdoor station. Auth flow: Auth0 refresh-token grant against `${HAVEN_AUTH0_DOMAIN}` using `HAVEN_CLIENT_ID` + `HAVEN_REFRESH_TOKEN`. The refresh token rotates on every refresh; the new token is persisted to `/data/haven_token.json` so restarts survive across rotations. The bootstrap `HAVEN_REFRESH_TOKEN` is captured once from a browser login session at `my.haveniaq.com`; if the refresh token expires (typically 30-90 days of disuse), a new bootstrap token is obtained via fresh browser login. On startup, the service backfills the last `HAVEN_BACKFILL_DAYS` of history (default 7) via the API range endpoints before entering steady-state polling.
+Polls the HAVEN Central Air Monitor's local HTTP API (`http://${HAVEN_HOST}/api/v1`, no auth) and writes `haven.indoor`. At startup it reads `/info` and refuses to run (exit 2) unless the device reports API version 1, product type `cam` and, when `HAVEN_EXPECTED_SERIAL` is set, that serial; an unreachable device is retried every 30 s. Each poll reads `/sensors` (the device's cached latest reading, refreshed about once a minute) and skips the write when `sensor_ready` is false. The point time is the device's reading time: poll time minus `latest_sensor_age_s`.
 
-**History:** Originally shipped as a CSV watcher (May 3, 2026) that monitored an inbox directory for `CAM_*.csv` exports from `my.haveniaq.com`. Replaced with this API-based poller mid-May 2026 (commit `3cccd63`) using the official `havenapi.tzoa.io` Pro API endpoints. Code references: API base URL at [`deploy/energy-stack/haven_ingest/app.py:62`](../deploy/energy-stack/haven_ingest/app.py#L62), endpoint paths at lines 189, 195, 205.
+**Prerequisites (outside this repo):** the local API is off by default and is turned on by enabling "Home Assistant" for the monitor in the HAVEN app (firmware 2.5.1+; running 2.5.2). The monitor sits on the Default network (Automation zone) at `192.168.1.227`, reserved in UniFi; pi-lab reaches it through the UniFi zone policy "Allow Pi -> HAVEN local API 80" (`192.168.20.10` → `192.168.1.227`, TCP 80 only, added 2026-11-18). Home Assistant polls the same API once a minute through its built-in `haven_iaq` integration; the two pollers are independent.
+
+**History:** CSV watcher (May 3, 2026) → HAVEN cloud Pro API poller at `havenapi.tzoa.io` with an Auth0 refresh token that had to be re-captured from a browser login about every 30 days (mid-May 2026, commit `3cccd63`) → local HTTP API (2026-11-18). The cloud version also wrote `haven.outdoor` (a paired outdoor station: AQI, pollutants, pollen) and backfilled 7 days at startup; neither exists locally, so both went with the token. Outdoor history up to 2026-11-18 stays in InfluxDB; `airnow-poller`, `purpleair-poller`, `nws-poller` and `ecowitt-ingest` cover outdoor AQI, PM and weather. Pollen has no replacement.
 
 **Env:**
-- `HAVEN_AUTH0_DOMAIN` — Auth0 tenant (default `haven-production.auth0.com`)
-- `HAVEN_CLIENT_ID` — Auth0 client ID for the HAVEN tenant
-- `HAVEN_REFRESH_TOKEN` — bootstrap refresh token captured from a browser login session; rotates per-call after first use, persisted to `/data/haven_token.json`. Re-bootstrap from a fresh browser login if the persisted token expires (typically 30-90 days of disuse).
-- `HAVEN_DEVICE_ID` — indoor sensor device ID (default `3645`)
-- `HAVEN_OUTDOOR_ID` — paired outdoor station ID (default `60585`)
+- `HAVEN_HOST` — monitor address (default `192.168.1.227`)
+- `HAVEN_DEVICE_ID` — `device_id` tag value (default `3645`, the cloud device ID the series has always carried; kept so existing series continue)
+- `HAVEN_EXPECTED_SERIAL` — optional serial guard (compose default `0000-6267`)
 - `HAVEN_POLL_INTERVAL` — seconds between polls (default 300)
-- `HAVEN_BACKFILL_DAYS` — startup backfill window (default 7)
 - `INFLUXDB_*` — standard
 
 **Writes:**
 
-| Measurement | Tags | Fields | Coverage |
+| Measurement | Tags | Fields | Notes |
 |---|---|---|---|
-| `haven.indoor` | `device_id` | `temp_f`, `temp_c`, `humidity_pct`, `tvoc_ppb`, status enums | 100% on temp/RH/tVOC; `pm25_ugm3` and `airflow_cfm` are flow-dependent (~3%) |
-| `haven.outdoor` | `station_id` | `temperature_c` (Celsius only), `humidity`, `dew_point`, AQI/pollutants, pollen | 100% |
+| `haven.indoor` | `device_id` | `temperature_c`, `humidity`, `pm_mc`, `pm_count`, `airflow`, `voc_count`, `voc_mc`, `pressure_kpa`, `pm10_ugm3`, `pm10_count_cm3`, `airflow_duration_s`, `sensor_age_s` | All floats. Legacy cloud names kept for Grafana and the kiosk |
 
-**Note on `haven.outdoor` units:** unlike `haven.indoor` which writes both `temp_f` and `temp_c`, `haven.outdoor` writes outdoor temperature in Celsius only (field name `temperature_c`). Downstream queries that need Fahrenheit must convert: `temp_f = temp_c * 9/5 + 32`. Consumers (Grafana panels, scheduler queries, etc.) should account for this asymmetry. If we need outdoor Fahrenheit as a first-class field for Arm B controller queries, the haven-ingest service should be extended to write `temp_f` alongside `temp_c` for symmetry with `haven.indoor`.
-
-**Idempotent on timestamp.** Backfill on startup re-writes the same `(measurement, device_id, ts)` tuples that the prior run wrote — Influx upserts and the data doesn't double.
+Local → `haven.indoor` mapping (checked against simultaneous cloud and local reads on 2026-11-18): `temperature_c` ← `temperature_c`; `humidity` ← `humidity_pct` (%); `pm_mc` ← `pm25_ugm3`; `pm_count` ← `pm25_count_cm3` (particles/cm³); `airflow` ← `airflow_mps` (m/s, signed); `voc_count` ← `tvoc_ppb` (the cloud's `voc_count` was integer ppb); `voc_mc` ← `tvoc_ppb × 40/17` (the cloud's ppb → µg/m³ factor, constant across 30 days of cloud data). Local only: `pressure_kpa`, `pm10_ugm3`, `pm10_count_cm3`, `airflow_duration_s`, and `sensor_age_s`. Not written: `co2_ppm` (HAVEN states the Central Air Monitor does not measure CO2; it reads a flat ~400) and the cloud's `voc_status` / `pm_status` / `humidity_status` / `combined_status` grades, which the device does not expose; their history up to 2026-11-18 remains.
 
 **Healthcheck:** `/tmp/last_poll_ok` marker.
 
-**Crucial flow-dependent insight:** the sparse `airflow_cfm` and `pm25_ugm3` rows aren't a defect — they're **only populated when the blower is moving air past the duct sensor**. This means:
-- Non-null `airflow_cfm` rows = blower runtime ground truth (cross-validate against Refoss `em:9` furnace blower power)
-- Non-null `airflow_cfm` value = real measured CFM at that moment, useful for delivered-BTU calc when paired with future supply-air temp instrumentation
+**Where the monitor sits, and what that means for every field.** The monitor is inside the return duct, just before the air handler. Its readings describe house air only while the blower is pulling air past it. Every field is written on every poll whether or not air is moving, so each query has to gate on blower state itself. Checked 2026-11-20:
+- **Gate on** `hvac.comfortnet` `blower_cfm > 0`, the furnace's own figure. Haven's `airflow != 0` agrees with it in 98% of 5-minute slots (Jun 1 – Jul 20, 2026) and works as a fallback. Refoss `em:9` (furnace blower power) is a third check.
+- **Temperature** with the blower off is the air standing in the duct, on average 3.4°F below the room sensors. It reaches return-air temperature about 10 minutes after a blower start and sinks ~2°F in the 20–30 minutes after a stop. Figures by mode are in [THERMAL_MODEL_2026-11.md](THERMAL_MODEL_2026-11.md#data-what-changed-since-june). RH and tVOC were not checked; the same placement applies to them.
+- **PM** (`pm_mc`) reads exactly 0 with the blower off. A zero means no flow, not clean air.
+- **`airflow` is an air speed, not CFM.** The local API reports signed m/s (`airflow_mps`, negative in this installation). The HAVEN app turns speed into CFM using the duct size entered at setup; the local `/sensors`, `/info` and `/status` responses carry neither that CFM nor the duct size. Since 2026-07-20 the live speed tracks ComfortNet `blower_cfm` closely in steady 5-minute slots: 1.01 m/s at 550 CFM, 2.50 at 1,100, 3.94 at 1,540 and 4.89 at 1,810 (sd 0.05–0.13 m/s). The relation is linear but not proportional (about 2.95 m/s per 1,000 CFM, less 0.62), so no single duct area matches the furnace's figure at every speed.
+- **Converting to CFM.** The return duct at the monitor is 24×12 in rigid metal (2.0 ft², per Chris 2026-11-20), so CFM ≈ |m/s| × 393.7. On that basis the Haven reads 398 CFM at the furnace's 550 (−28%), 824 at 910 (−9%), 984 at 1,100 (−11%), 1,551 at 1,540 (+1%) and 1,925 at 1,810 (+6%). The two agree within about 10% from 910 CFM up and diverge at the 550 CFM circulation speed. Which one is off at low speed is not known: the Haven is a single-point speed reading, and the furnace's CFM is its own estimate, not a measurement.
+- **Two traps in the `airflow` history before 2026-11-18.**
+  - **Backfilled blocks are not speeds.** The cloud poller backfilled 7 days from a different endpoint (`telemetry_range`) at every restart. In those blocks `airflow` is a flat ~150 (sometimes 300) whenever air is moving, at any blower speed. That is an on/off value. About half the non-zero cloud-era rows are of this kind. They are positive; live speeds are negative.
+  - **Scale step in the live speeds.** On Jun 24–26 they are about 3.6 times smaller for the same CFM than from Jul 19 on (1.10 vs 3.94 m/s at 1,540 CFM). The cause is not known.
+- **Blower coverage:** about 40% of the time in May–June 2026; essentially continuous since 2026-07-20. Readings since then are valid around the clock.
+
+An earlier version of this section described sparse `airflow_cfm` and `pm25_ugm3` rows that were only populated under flow. Those were the CSV-export field names. The fields are `airflow` and `pm_mc`, and they are never null.
 
 ---
 
@@ -480,15 +482,20 @@ HTTP receiver for the Ecowitt GW1200 gateway's "Customized Server" upload. The G
 **Two-stream design (shaded canonical + sun comparator):** the WS90 7-in-1 sits in direct sun on the pergola — its onboard temp/RH (`tempf`/`humidity`) is a sun-exposure comparator, NOT canonical outdoor air temperature for meteorological work. A standalone WN31 on a WH31 channel, mounted in a UV-shielded enclosure on the shaded N/E wall, provides the canonical shaded reading. `ECOWITT_SHADED_CHANNEL` (1–8) tells the parser which channel is the shaded reference; without that env var set, the `outdoor_*` fields are not written — fail-loud rather than silently substituting sun data for shaded data.
 
 **Hardware in this deployment:**
-- GW1200B v1.4.7 — gateway, indoor (basement/utility room). Source of `tempinf`/`humidityin`/`baromrelin`.
+- GW1200B v1.4.9 (auto-updated from 1.4.7 on 2026-12-05) — gateway, indoor (basement/utility room), Wi-Fi at `192.168.20.141` on the homelab VLAN (MAC `10:20:BA:C4:65:8C`). Source of `tempinf`/`humidityin`/`baromrelin`. Its local web API (`http://192.168.20.141/get_ws_settings`) shows the live upload config without the app.
 - WS90 — 7-in-1 on pergola, S/E facing. Wind, solar, UV, piezo rain, lightning, AND onboard temp/RH (sun-exposed at `tempf`/`humidity`).
 - WN31 — multi-channel temp/RH on the shaded N/E wall under a UV shield. Dip switches 1–3 set channel 1–8 at the sensor; `ECOWITT_SHADED_CHANNEL` tells the parser which channel is canonical.
 
-**Gateway-side config** (WSView app → Weather Services → Customized): Protocol `Ecowitt`, Server `<pi-lab LAN IP>`, Path `/data/report/`, Port `8088`, Upload `60 seconds`.
+**Gateway-side config** (WSView app → Weather Services → Customized): Protocol `Ecowitt`, Server `192.168.20.10`, Path `/data/report/`, Port `8088`, Upload `60 seconds`.
+
+**One custom server only.** The gateway holds a single Ecowitt-protocol custom server. Entering a second receiver in the app *replaces* the Pi; it does not add one. That happened on 2026-12-05 19:10 CST when Home Assistant was entered there: ingest went dark until 2026-12-08 08:51 CST (no `ecowitt.weather` rows in that window). Home Assistant gets the data by relay instead (`ECOWITT_FORWARD_URL`, below).
+
+**Relay to Home Assistant.** With `ECOWITT_FORWARD_URL` set, every push that parses as gateway data is re-POSTed unchanged (same body and `Content-Type`) to that URL, Home Assistant's Ecowitt webhook at `192.168.1.29:8123`. A single background worker with a 10-push queue and 5 s timeout does the sending, so a slow or dead HA never delays the InfluxDB write or the reply to the gateway; when the queue is full, pushes are dropped for HA only. Logs `forward_failed` once when HA stops answering and `forward_recovered` (with the count of failed pushes) when it comes back. HA's webhook returns 200 even for an unknown webhook id, so a wrong id shows up only as HA entities not updating. The Pi already reaches HA on TCP 8123 (checked 2026-12-08); no firewall change was needed. Scanner junk that doesn't parse is never relayed.
 
 **Env:**
 - `ECOWITT_LISTEN_PORT` — TCP port to bind (default `8088`)
 - `ECOWITT_SHADED_CHANNEL` — WH31 channel (1–8) hosting the shaded reference sensor. When set, `outdoor_temp_f`/`rh_pct`/`dewpoint_f` are sourced from that channel. When unset, those fields are not written.
+- `ECOWITT_FORWARD_URL` — optional relay target, `http://<ha>:8123/api/webhook/<id>`. Lives only in the Pi's `.env` (and the SOPS backup): the webhook id is the only credential, and it is never logged in full. Blank = no relay.
 - `INFLUXDB_URL` (default `http://influxdb:8086`)
 - `INFLUXDB_TOKEN`, `INFLUXDB_ORG`, `INFLUXDB_BUCKET` — standard credentials
 
@@ -505,7 +512,9 @@ HTTP receiver for the Ecowitt GW1200 gateway's "Customized Server" upload. The G
 
 **Consumed by:** Controller Cockpit (`deploy/energy-stack/cockpit/backend/influx.py::query_outdoor_now` reads `ch1_*` for live outdoor display). Future bias-correction work pairs `ch1_temp_f` against NWS forecast for affine intercept+slope fit.
 
-**Healthcheck:** `/tmp/last_push_ok` marker.
+**Healthcheck:** `/tmp/last_push_ok` marker. Tracks gateway pushes only; the HA relay does not affect health.
+
+**Logs:** requests that aren't gateway data (`empty_payload`, `unknown_path`, `push_failed`) carry the sender's IP as `client`. Port 8088 drew WordPress/vBulletin exploit-scanner payloads in two one-hour bursts (2026-11-24, 2026-11-29) before the sender was logged.
 
 **Ports:** `8088` is bound on the host (not container-network-only) so the GW1200 on the LAN can reach it. No firewall changes — already allowed by the LAN→Homelab ZBF.
 
@@ -520,6 +529,7 @@ Single-bot Telegram client (`@EnergyStackBot`, separate from any other Telegram 
 - **Daily summary** at 8 AM local (HTML-formatted): yesterday's cost, kWh, peak demand, fridge anomaly check, HVAC schedule fired, weather forecast for today.
 - **Alerts**, checked every 5 min (deduplicated 30 min):
   - **Poller silent**: no recent write to its measurement, per-poller tolerance — sub-minute pollers default 10 min, NWS 70 min, thermostat / comfortnet-publisher 30 min, pjm-dm2-poller 130 min (hourly heartbeat, two missed cycles fire).
+  - **ComEd price feed outage** (comed-poller only, since 2026-10-21): exactly two alerts per outage instead of a re-ring every 30 min. `ComEd price feed down (comed-poller)`, severity `warn`, the first check after `comed.prices` has been silent more than 25 min; nothing while it stays down; `ComEd price feed back (comed-poller)`, severity `ok`, the first check after data lands again, with the outage span in the body. Both carry dedupe key `silent:comed-poller` (the mute prefix still applies). State is in memory, so a notifier restart mid-outage sends one more down alert.
   - **Price spike**: current 5-min ComEd price > `$TELEGRAM_PRICE_SPIKE_C` ¢/kWh.
   - **Fridge anomaly**: recent-6h mean > 1.5× and Δ > 50 W vs. 14-day baseline.
   - **HVAC scheduler errors**: latest `hvac.actions` row in the last hour with a non-skip error.
