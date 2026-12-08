@@ -172,7 +172,7 @@ The realistic effects are smaller (section 1), so treat these as upper bounds.
 | Arm B release / rebound | No change unless the model shows a clear gain before the freeze |
 | Control path | TCC cloud through 2028; local control after the follow-up |
 | Capacity protection | Proposed: shared protocol in **both** arms on flagged days, flag days kept in the analysis (see below). Pending sign-off |
-| Thermostat control sensing | Proposed: average two RedLINK sensors (C7189R1004): the existing 2F primary bedroom (door closed) + a new one in the 1F kitchen hallway (open to the living room, tees to the foyer). Install this winter so the model can be refit and Arm A setpoints checked before the freeze; frozen through 2028. Pending: CTK04 averaging menu confirmed from its install guide |
+| Thermostat control sensing | Proposed: average two RedLINK sensors (C7189R1004): the existing 2F primary bedroom (door closed) + a new one in the 1F kitchen hallway (open to the living room, tees to the foyer). Install this winter so the model can be refit and Arm A setpoints checked before the freeze; frozen through 2028. The CTK04 install guide (Honeywell 69-2688, Rev. 10-15) confirms up to 6 wireless sensors and that "if multiple sensors are used, the thermostat will respond to an average". Add via MENU > INSTALLER OPTIONS > (date code) > WIRELESS DEVICE MANAGER > ADD DEVICE. The guide doesn't say whether the thermostat's own built-in sensor joins the average, or what the display shows: check on the device after pairing |
 | Sensors to add before arm 1 | WH31 beside each RedLINK sensor (control-temperature proxy at 0.18°F resolution), attic and supply-air probes (WN34-type; ingest change needed), second CT set under investigation. The office (desk) is already covered by the gateway |
 
 ## Capacity protection as a shared protocol (proposal)
@@ -200,6 +200,24 @@ Simulated on 2026 with the original Arm A. Protocol on flagged weekdays:
 - **Value:** about $116 a year per kW removed from the capacity hours (billing
   factors, loss factor 1.05). The model under-predicts hot-afternoon load by
   ~30%, so the real kW and value are likely higher than shown.
+
+## Thermostat drift in 2026 (found 2026-12-08)
+
+The thermostat's own log (`hvac.thermostat`) shows how far the house left the
+frozen Arm A settings:
+
+| From | What | Frozen value |
+|---|---|---|
+| 2026-06 | Display switched to °C (0.5° steps). June–July program = 23.0 / 25.5 / 24.0°C, i.e. Arm A rounded | 73 / 78 / 75°F |
+| 2026-07-17 | Fan mode **On** (continuous blower) | Follow Schedule (Auto, Circulate 1–7pm) |
+| 2026-07-31 | Program 24.0 / 26.0 / 24.5°C (about +1°F) | 73 / 78 / 75°F |
+| 2026-11-18 7pm | Permanent hold, heat 24.0°C, cool 29.5°C (winter) | — |
+
+Before the freeze: reprogram the schedule, return the fan to Follow Schedule
+(or decide on purpose that continuous fan is part of the design, which adds
+blower energy and re-evaporates coil moisture), and clear the Permanent hold.
+The notifier's frozen-program check alerts on all four kinds of drift once
+armed (`PROGRAM_CHECK_FROM`).
 
 ## Comparator decision (2026-12-08)
 

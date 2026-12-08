@@ -67,12 +67,14 @@ import signal
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 import aiohttp
 from influxdb_client import InfluxDBClient  # type: ignore[attr-defined]  # influxdb_client.__init__ exports via __getattr__; stubs lack __all__
+
+from . import program_check
 
 
 def log(level: str, msg: str, **fields: Any) -> None:
@@ -93,6 +95,7 @@ class Config:
     alert_dedupe_min: int
     alert_mute_prefixes: tuple[str, ...]
     tz_name: str
+    program_check_window: tuple[date, date] | None
     influx_url: str
     influx_token: str
     influx_org: str
@@ -121,11 +124,20 @@ class Config:
                 p.strip() for p in os.environ.get("ALERT_MUTE_PREFIXES", "").split(",") if p.strip()
             ),
             tz_name=os.environ.get("SCHEDULER_TZ", "America/Chicago"),
+            program_check_window=parse_window(os.environ.get("PROGRAM_CHECK_FROM", ""),
+                                              os.environ.get("PROGRAM_CHECK_TO", "")),
             influx_url=os.environ.get("INFLUXDB_URL", "http://influxdb:8086"),
             influx_token=required("INFLUXDB_TOKEN"),
             influx_org=required("INFLUXDB_ORG"),
             influx_bucket=required("INFLUXDB_BUCKET"),
         )
+
+
+def parse_window(start: str, end: str) -> tuple[date, date] | None:
+    """Inclusive local-date window; disabled (None) unless the start is set."""
+    if not start.strip():
+        return None
+    return date.fromisoformat(start.strip()), date.fromisoformat(end.strip()) if end.strip() else date.max
 
 
 # ---- The alert intake (the only destination) --------------------------------
@@ -1066,6 +1078,63 @@ from(bucket: "{bucket}")
     )]
 
 
+# ---- Frozen thermostat program ---------------------------------------------
+
+PROGRAM_ISSUE_TITLES = {
+    "program": "Thermostat program has drifted from the frozen Arm A schedule",
+    "permanent_hold": "Thermostat is on a Permanent hold",
+    "fan_mode": "Thermostat fan is not on Follow Schedule",
+    "system_mode": "Thermostat system mode is not Auto",
+}
+
+
+class ProgramDriftTracker:
+    """One alert per issue per local day while it lasts, and one when it clears."""
+
+    def __init__(self, tz: ZoneInfo) -> None:
+        self.tz = tz
+        self.alerted: dict[str, date] = {}
+
+    def update(self, issues: dict[str, str | None], now: datetime) -> list[Alert]:
+        today = now.astimezone(self.tz).date()
+        out: list[Alert] = []
+        for issue, detail in issues.items():
+            if detail:
+                if self.alerted.get(issue) != today:
+                    self.alerted[issue] = today
+                    out.append(Alert(
+                        key=f"program_drift:{issue}:{today.isoformat()}", lane="chris", severity="warn",
+                        title=PROGRAM_ISSUE_TITLES[issue],
+                        text=(f"{detail}.\nRestore it on the thermostat. During the experiment "
+                              "this is a protocol deviation to log.")))
+            elif issue in self.alerted:
+                del self.alerted[issue]
+                out.append(Alert(
+                    key=f"program_drift:{issue}:ok:{now.strftime('%Y%m%dT%H%M%SZ')}", lane="chris",
+                    severity="ok", title=f"Resolved: {PROGRAM_ISSUE_TITLES[issue].lower()}",
+                    text="The thermostat matches the frozen program again."))
+        return out
+
+
+PROGRAM_LOOKBACK_MIN = 35   # three to four 10-minute thermostat polls
+
+
+def check_program_drift(query_api: Any, bucket: str, tracker: ProgramDriftTracker, now: datetime,
+                        window: tuple[date, date] | None) -> list[Alert]:
+    if window is None or not (window[0] <= now.astimezone(tracker.tz).date() <= window[1]):
+        return []
+    flux = f'''
+from(bucket: "{bucket}")
+  |> range(start: -{PROGRAM_LOOKBACK_MIN}m)
+  |> filter(fn: (r) => r._measurement == "hvac.thermostat")
+  |> filter(fn: (r) => r._field == "cool_setpoint_f" or r._field == "heat_setpoint_f" or
+                       r._field == "hold_mode" or r._field == "fan_mode" or r._field == "hvac_mode")
+  |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+'''
+    rows = fetch_one(query_api, flux)
+    return tracker.update(program_check.evaluate(rows, tracker.tz), now)
+
+
 # ---- Main loop -------------------------------------------------------------
 
 async def daily_summary_loop(cfg: Config, query_api: Any, tz: ZoneInfo, stop: asyncio.Event) -> None:
@@ -1104,6 +1173,7 @@ async def alert_loop(cfg: Config, query_api: Any, stop: asyncio.Event) -> None:
     last_sent: dict[str, datetime] = {}
     tracker = PriceSpikeTracker(cfg.price_spike_threshold_c, cfg.price_spike_bands_c, cfg.price_spike_end_readings)
     comed_feed = FeedOutageTracker("comed-poller", "ComEd price feed", COMED_SILENT_TOL_MIN, tz)
+    program = ProgramDriftTracker(tz)
     # Tracker alerts are one-shot (the tracker has already moved on), so they wait here
     # until the intake takes them, outside the dedupe window (a short outage's down and
     # back share a key); the stateless checks simply re-emit next tick.
@@ -1122,6 +1192,8 @@ async def alert_loop(cfg: Config, query_api: Any, stop: asyncio.Event) -> None:
             pending.extend(run_check("price_spike", check_price_spike, query_api, cfg.influx_bucket, tracker, now))
             pending.extend(filter_muted(run_check("comed_feed", check_comed_feed, query_api, cfg.influx_bucket,
                                                   comed_feed, now), cfg.alert_mute_prefixes))
+            pending.extend(filter_muted(run_check("program_drift", check_program_drift, query_api, cfg.influx_bucket,
+                                                  program, now, cfg.program_check_window), cfg.alert_mute_prefixes))
             alerts: list[Alert] = []
             alerts.extend(run_check("poller_silence", check_poller_silence, query_api, cfg.influx_bucket, cfg.poller_silent_min))
             alerts.extend(run_check("device_status", check_device_status_failures, query_api, cfg.influx_bucket))
@@ -1167,7 +1239,8 @@ async def main_async(cfg: Config) -> int:
         poller_silent_min=cfg.poller_silent_min,
         price_spike_threshold_c=cfg.price_spike_threshold_c,
         price_spike_bands_c=cfg.price_spike_bands_c,
-        intake_url=cfg.intake_url)
+        intake_url=cfg.intake_url,
+        program_check_window=[d.isoformat() for d in cfg.program_check_window] if cfg.program_check_window else None)
 
     influx = InfluxDBClient(url=cfg.influx_url, token=cfg.influx_token, org=cfg.influx_org)
     query_api = influx.query_api()

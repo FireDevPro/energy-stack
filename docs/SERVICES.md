@@ -549,6 +549,13 @@ Single-bot Telegram client (`@EnergyStackBot`, separate from any other Telegram 
   - **HVAC scheduler errors**: latest `hvac.actions` row in the last hour with a non-skip error.
   - **PJM feed failure**: any `pjm.feed_status` row with `success=false` written in the last 10 min fires immediately with the actual `error_type` / `error_msg` from the poller. Real-time signal for fetch failures (auth, schema drift, 4xx/5xx) — no SLA tolerance, no in-season gate.
   - **PJM feed staleness**: per-feed deadman on `pjm.feed_status` for feeds that *had* succeeded before but went longer than their tolerance without another success — DA LMP 25 h, load forecast 14 h, weekly metered 192 h, RTO peak 14 h cooling-season-only, NSPL 168 h within Dec/Jan window. Backstop for the case where the poller is alive (heartbeat fires) and the feed isn't reporting failures (no failure-row alert) but data has nonetheless gone stale — e.g., a fetcher that silently returns 0 points or a PJM publishing-schedule shift. Cold-start (no rows of any kind) stays silent here; the failure-row alert above handles broken-since-deploy cases as soon as the feed actually attempts.
+  - **Frozen thermostat program** (from 2026-12-08; armed only between `PROGRAM_CHECK_FROM` and `PROGRAM_CHECK_TO`, off by default): reads the last 35 min of `hvac.thermostat` and compares it with the frozen Arm A program in `telegram_notifier/program_check.py` (the 2026-05-26 freeze adopted for 2027). Four issues, each only when every reading (at least two polls) shows it:
+    - setpoints differ from the program while the thermostat follows it (`hold_mode` `Off`; timed holds are the controller's and skipped; 25 min grace after each period change; ±0.75°F absorbs the 0.5°C display rounding);
+    - a Permanent hold;
+    - fan not on Follow Schedule;
+    - system mode not Auto.
+
+    One `chris`-lane alert per issue per local day, and one `ok` when it clears; a poller gap is not a clear. Replayed over Jun–Dec 2026, it would have flagged the program drift from 2026-07-31 (Wake cool 75.2°F against 73°F) and the fan set to On from 2026-07-17, both unnoticed at the time.
 - **Backup notifications** (separate path — not by this service, but by `pi-backup.sh` reading the same `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` from `.env`).
 
 **Env:**
@@ -560,6 +567,7 @@ Single-bot Telegram client (`@EnergyStackBot`, separate from any other Telegram 
 - `ALERT_DEDUPE_MIN` — minutes to suppress repeated identical alerts (default 30)
 - `ALERT_MUTE_PREFIXES` — comma-separated alert-key prefixes to suppress entirely, e.g. `silent:eagle-poller,pjm_feed_stale:,pjm_feed_failed:` (default none; set via `TELEGRAM_ALERT_MUTE_PREFIXES` in `.env`)
 - `SCHEDULER_TZ` — for "8 AM local" interpretation (default `America/Chicago`)
+- `PROGRAM_CHECK_FROM`, `PROGRAM_CHECK_TO` — inclusive local dates (`YYYY-MM-DD`) arming the frozen-program check; blank `FROM` = off (default), blank `TO` = open-ended
 - `INFLUXDB_*`
 
 **Cost calculation** uses hourly price-weighted Flux integral with `timeSrc:"_start"` alignment and `timezone.location` for local-midnight truncation — important fix from the bug where naive sum-of-power × current-price over-estimated cost ~2×. Same Flux pattern is shared with the Grafana cost panels.

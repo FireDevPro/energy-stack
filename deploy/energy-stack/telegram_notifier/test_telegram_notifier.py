@@ -502,7 +502,8 @@ async def test_alert_loop_mute_prefix_still_silences_the_comed_feed(monkeypatch)
 _BASE_CFG = Config(intake_url="http://intake.test/alert", summary_hour=8, alert_check_interval_s=300,
                    poller_silent_min=10, price_spike_threshold_c=20.0, price_spike_bands_c=(30.0, 40.0),
                    price_spike_end_readings=2, alert_dedupe_min=30, alert_mute_prefixes=(),
-                   tz_name="America/Chicago", influx_url="http://influx", influx_token="t",
+                   tz_name="America/Chicago", program_check_window=None,
+                   influx_url="http://influx", influx_token="t",
                    influx_org="o", influx_bucket="energy")
 
 
