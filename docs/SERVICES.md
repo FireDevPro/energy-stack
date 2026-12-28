@@ -546,7 +546,7 @@ Single-bot Telegram client (`@EnergyStackBot`, separate from any other Telegram 
 - **Alerts**, checked every 5 min (deduplicated 30 min):
   - **Poller silent**: no recent write to its measurement, per-poller tolerance — sub-minute pollers default 10 min, NWS 70 min, thermostat / comfortnet-publisher 30 min, pjm-dm2-poller 130 min (hourly heartbeat, two missed cycles fire).
   - **ComEd price feed outage** (comed-poller only, since 2026-10-21): exactly two alerts per outage instead of a re-ring every 30 min. `ComEd price feed down (comed-poller)`, severity `warn`, the first check after `comed.prices` has been silent more than 25 min; nothing while it stays down; `ComEd price feed back (comed-poller)`, severity `ok`, the first check after data lands again, with the outage span in the body. Both carry dedupe key `silent:comed-poller` (the mute prefix still applies). State is in memory, so a notifier restart mid-outage sends one more down alert.
-  - **Price spike**: current 5-min ComEd price > `$TELEGRAM_PRICE_SPIKE_C` ¢/kWh.
+  - **Price spike**: one alert when the 5-min ComEd price reaches `$TELEGRAM_PRICE_SPIKE_C` ¢/kWh, one per higher band (`PRICE_SPIKE_BANDS_C`), one when it is over.
   - **Fridge anomaly**: recent-6h mean > 1.5× and Δ > 50 W vs. 14-day baseline.
   - **HVAC scheduler errors**: latest `hvac.actions` row in the last hour with a non-skip error.
   - **PJM feed failure**: any `pjm.feed_status` row with `success=false` written in the last 10 min fires immediately with the actual `error_type` / `error_msg` from the poller. Real-time signal for fetch failures (auth, schema drift, 4xx/5xx) — no SLA tolerance, no in-season gate.
@@ -557,8 +557,9 @@ Single-bot Telegram client (`@EnergyStackBot`, separate from any other Telegram 
     - fan not on Follow Schedule;
     - system mode not Auto.
 
-    One `chris`-lane alert per issue per local day, and one `ok` when it clears; a poller gap is not a clear. Replayed over Jun–Dec 2026, it would have flagged the program drift from 2026-07-31 (Wake cool 75.2°F against 73°F) and the fan set to On from 2026-07-17, both unnoticed at the time.
-  - **Capacity day** (rev 5 controller): one `chris`-lane notice per flagged day, sent once the controller writes the `hvac.capacity_flag` row the evening before (after the 18:00 forecast cutoff). Wording says when the protocol is `log_only`.
+    One alert per issue per local day, and one `ok` when it clears; a poller gap is not a clear. Replayed over Jun–Dec 2026, it would have flagged the program drift from 2026-07-31 (Wake cool 75.2°F against 73°F) and the fan set to On from 2026-07-17, both unnoticed at the time.
+  - **Capacity day** (rev 5 controller): one notice per flagged day, sent once the controller writes the `hvac.capacity_flag` row the evening before (after the 18:00 forecast cutoff). Wording says when the protocol is `log_only`.
+- **Delivery**: straight to the Telegram API (the Chief's alert intake is no longer used). An alert raised once (price spike, feed outage, program drift, capacity day) is retried every check until Telegram takes it, and dropped after 6 hours with an `alert_dropped_undelivered` log line.
 - **Backup notifications** (separate path — not by this service, but by `pi-backup.sh` reading the same `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` from `.env`).
 
 **Env:**
