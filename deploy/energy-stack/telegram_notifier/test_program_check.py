@@ -113,7 +113,7 @@ def test_tracker_alerts_once_a_day_then_clears() -> None:
     now = local(8)
     first = t.update({"fan_mode": "fan 'On'"}, now)
     assert [a.key for a in first] == ["program_drift:fan_mode:2027-06-15"]
-    assert first[0].lane == "chris" and first[0].severity == "warn"
+    assert first[0].severity == "warn"
     assert t.update({"fan_mode": "fan 'On'"}, now + timedelta(hours=3)) == []
     assert len(t.update({"fan_mode": "fan 'On'"}, now + timedelta(days=1))) == 1
     cleared = t.update({"fan_mode": None}, now + timedelta(days=1, hours=1))

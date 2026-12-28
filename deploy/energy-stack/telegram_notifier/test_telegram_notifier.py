@@ -32,7 +32,8 @@ from .app import (
     FeedOutageTracker,
     PJM_FEED_SLAS,
     PriceSpikeTracker,
-    post_intake,
+    render,
+    send_telegram,
     check_comed_feed,
     check_controller_down,
     check_device_status_failures,
@@ -248,7 +249,7 @@ def test_daily_summary_loop_exits_immediately_when_summary_hour_negative():
 # one per episode event, not one per 5-minute price. Start when the price
 # crosses the threshold, one more when it climbs through a band, one when it
 # has been under the threshold for two consecutive readings. All pass through
-# to Chris (lane "chris"); the Chief does not reason over them.
+# to Chris.
 
 T0 = datetime(2026, 10, 20, 15, 0, tzinfo=timezone.utc)
 
@@ -264,7 +265,6 @@ def at(minutes: int) -> datetime:
 def test_tracker_start_once_then_silent():
     t = T()
     a = t.update(24.0, at(0))
-    assert [x.lane for x in a] == ["chris"]
     assert a[0].key.startswith("price_spike:start:")
     assert "24.0" in a[0].title
     assert t.update(27.0, at(5)) == []          # a wandering price is the same episode
@@ -276,7 +276,6 @@ def test_tracker_bands_fire_once_each_in_order():
     t.update(24.0, at(0))
     a = t.update(45.0, at(5))
     assert [x.key.split(":")[2] for x in a] == ["30", "40"]
-    assert all(x.lane == "chris" for x in a)
     assert t.update(46.0, at(10)) == []
 
 
@@ -329,7 +328,7 @@ def test_check_price_spike_feeds_tracker(monkeypatch):
 
 async def test_tracker_alerts_survive_a_failed_post_and_a_raising_check(monkeypatch):
     """Review 2026-10-20: the tracker mutates state before the post, so a start whose post
-    fails (intake restarting) or a tick whose later check raises must still reach Chris
+    fails (Telegram unreachable) or a tick whose later check raises must still reach Chris
     next tick. The loop keeps tracker alerts pending until they post."""
     import asyncio
     posted: list[str] = []
@@ -342,7 +341,7 @@ async def test_tracker_alerts_survive_a_failed_post_and_a_raising_check(monkeypa
         posted.append(alert.key)
         return True
 
-    monkeypatch.setattr(app, "post_intake", fake_post)
+    monkeypatch.setattr(app, "send_telegram", fake_post)
     for name in ("check_poller_silence", "check_controller_down", "check_fridge_anomalies",
                  "check_pjm_feed_freshness", "check_pjm_feed_failures", "check_comed_feed"):
         monkeypatch.setattr(app, name, lambda *a, **k: [])
@@ -364,7 +363,7 @@ async def test_tracker_alerts_survive_a_failed_post_and_a_raising_check(monkeypa
     stop.set()
     await task
     starts = [k for k in posted if k.startswith("price_spike:start:")]
-    assert len(starts) == 1, posted            # the one start reached the intake, exactly once
+    assert len(starts) == 1, posted            # the one start was delivered, exactly once
 
 # ---- ComEd feed outage: one down, one back (Chris, 2026-10-21) --------------
 
@@ -397,7 +396,6 @@ def test_feed_outage_replay_of_2026_10_21_is_exactly_two_alerts():
     ]
     (down_at, down), (back_at, back) = out
     assert down.key == back.key == "silent:comed-poller"
-    assert down.lane == back.lane == "chief" and down.kind == back.kind == "alert"
     assert down_at == OUTAGE_LAST_GOOD + timedelta(minutes=25, seconds=30)    # first tick past 25 min
     assert down.text.startswith("No data for 26 min (tolerance 25 min); last data 2026-10-21 12:08 CDT.")
     assert back_at - OUTAGE_RESUMED < timedelta(minutes=5)                     # first tick after it resumed
@@ -469,7 +467,7 @@ async def _run_loop_with_comed(monkeypatch: pytest.MonkeyPatch, emits: list[list
         posted.append((alert.key, alert.severity))
         return True
 
-    monkeypatch.setattr(app, "post_intake", fake_post)
+    monkeypatch.setattr(app, "send_telegram", fake_post)
     for name in ("check_price_spike", "check_poller_silence", "check_device_status_failures",
                  "check_controller_down", "check_fridge_anomalies", "check_pjm_feed_freshness",
                  "check_pjm_feed_failures"):
@@ -497,9 +495,9 @@ async def test_alert_loop_mute_prefix_still_silences_the_comed_feed(monkeypatch)
     assert posted == []
 
 
-# ---- the intake is the only destination ------------------------------------
+# ---- Telegram delivery ------------------------------------------------------
 
-_BASE_CFG = Config(intake_url="http://intake.test/alert", summary_hour=8, alert_check_interval_s=300,
+_BASE_CFG = Config(bot_token="TOK", chat_id="42", summary_hour=8, alert_check_interval_s=300,
                    poller_silent_min=10, price_spike_threshold_c=20.0, price_spike_bands_c=(30.0, 40.0),
                    price_spike_end_readings=2, alert_dedupe_min=30, alert_mute_prefixes=(),
                    tz_name="America/Chicago", program_check_window=None,
@@ -543,64 +541,86 @@ class _FakeSession:
         return _FakeResp(_FakeSession.status)
 
 
-async def test_post_intake_payload(monkeypatch):
+async def test_send_telegram_payload(monkeypatch):
     _FakeSession.posted.clear()
     _FakeSession.status = 200
     monkeypatch.setattr(aiohttp, "ClientSession", _FakeSession)
-    ok = await post_intake(_cfg(), Alert(key="price_spike:start:x", text="Defer big loads if possible.",
-                                         title="ComEd price spike: 24.0¢/kWh", lane="chris", severity="warn"))
+    ok = await send_telegram(_cfg(), Alert(key="price_spike:start:x", text="Defer big loads if possible.",
+                                           title="ComEd price spike: 24.0¢/kWh", severity="warn"))
     assert ok is True
     url, body = _FakeSession.posted[0]
-    assert url == "http://intake.test/alert"
-    assert body["source"] == "energy" and body["lane_hint"] == "chris" and body["severity"] == "warn"
-    assert body["title"] == "ComEd price spike: 24.0¢/kWh" and body["body"] == "Defer big loads if possible."
-    assert body["dedupe_key"] == "price_spike:start:x" and body["html"] is False and body["kind"] == "alert"
+    assert url == "https://api.telegram.org/botTOK/sendMessage"
+    assert body["chat_id"] == "42" and body["parse_mode"] == "HTML"
+    assert body["text"] == "⚠️ <b>ComEd price spike: 24.0¢/kWh</b>\nDefer big loads if possible."
 
 
-async def test_post_intake_defaults_title_to_first_line_and_reports_failure(monkeypatch):
+async def test_send_telegram_reports_refusal(monkeypatch):
     _FakeSession.posted.clear()
-    _FakeSession.status = 500
+    _FakeSession.status = 403
     monkeypatch.setattr(aiohttp, "ClientSession", _FakeSession)
-    ok = await post_intake(_cfg(), Alert(key="silent:eagle-poller", text="eagle-poller silent 12 min\nlast write 14:02"))
-    assert ok is False
-    _, body = _FakeSession.posted[0]
-    assert body["title"] == "eagle-poller silent 12 min" and body["lane_hint"] == "chief"
+    assert await send_telegram(_cfg(), Alert(key="k", text="t")) is False
 
 
-async def test_alert_loop_posts_by_lane_and_keeps_failed_keys(monkeypatch):
+async def test_send_telegram_never_logs_the_token(monkeypatch, capsys):
+    class Boom(_FakeSession):
+        def post(self, url: str, json: dict[str, Any], timeout: Any = None) -> _FakeResp:
+            raise RuntimeError(f"cannot reach {url}")
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Boom)
+    assert await send_telegram(_cfg(), Alert(key="k", text="t")) is False
+    out = capsys.readouterr().out
+    assert "telegram_send_error" in out and "TOK" not in out
+
+
+def test_render_escapes_titled_alerts_and_passes_untitled_html_through():
+    assert render(Alert(key="k", title="a < b", text="x & y", severity="ok")) == "✅ <b>a &lt; b</b>\nx &amp; y"
+    assert render(Alert(key="k", text="<b>poller</b> silent")) == "<b>poller</b> silent"
+
+
+def test_pjm_failure_error_text_is_escaped(monkeypatch):
+    """Telegram refuses a message with a stray '<', so upstream error text must be escaped."""
+    monkeypatch.setattr(app, "latest_pjm_feed_failures", lambda q, b, m: [
+        {"feed": "da_lmp", "error_type": "HTTPError", "error_msg": "<html>502</html>", "_time": None}])
+    [a] = check_pjm_feed_failures(MagicMock(), "energy")
+    assert "&lt;html&gt;502" in a.text and "<html>" not in a.text
+
+
+async def _run_ticks(monkeypatch: pytest.MonkeyPatch, seconds: float, deliver: Any) -> list[str]:
+    """Run the loop at 1 s ticks: one spike start on tick 1, a silent poller on every tick."""
     import asyncio
-    posted: list[dict[str, Any]] = []
-    fail_first = {"n": 0}
+    attempts: list[str] = []
 
-    async def fake_post(cfg: Config, alert: Alert) -> bool:
-        posted.append({"key": alert.key, "lane": alert.lane})
-        fail_first["n"] += 1
-        return fail_first["n"] != 1          # the first post fails, the rest succeed
+    async def fake_send(cfg: Config, alert: Alert) -> bool:
+        attempts.append(alert.key)
+        return bool(deliver(len(attempts)))
 
-    monkeypatch.setattr(app, "post_intake", fake_post)
-    for name in ("check_poller_silence", "check_device_status_failures", "check_controller_down",
-                 "check_fridge_anomalies", "check_pjm_feed_freshness", "check_pjm_feed_failures",
-                 "check_comed_feed"):
+    monkeypatch.setattr(app, "send_telegram", fake_send)
+    for name in ("check_device_status_failures", "check_controller_down", "check_fridge_anomalies",
+                 "check_pjm_feed_freshness", "check_pjm_feed_failures", "check_comed_feed"):
         monkeypatch.setattr(app, name, lambda *a, **k: [])
     monkeypatch.setattr(app, "check_poller_silence", lambda *a, **k: [Alert(key="silent:x", text="x silent")])
-    spike_once = iter([[Alert(key="price_spike:start:s", text="d", title="t", lane="chris")]])   # a tracker emits a start once
+    spike_once = iter([[Alert(key="price_spike:start:s", text="d", title="t")]])
     monkeypatch.setattr(app, "check_price_spike", lambda q, b, tracker, now: next(spike_once, []))
     stop = asyncio.Event()
-    cfg = _cfg(alert_check_interval_s=1)
+    task = asyncio.create_task(app.alert_loop(_cfg(alert_check_interval_s=1), MagicMock(), stop))
+    await asyncio.sleep(seconds)
+    stop.set()
+    await task
+    return attempts
 
-    async def run_two_ticks() -> None:
-        task = asyncio.create_task(app.alert_loop(cfg, MagicMock(), stop))
-        await asyncio.sleep(1.5)
-        stop.set()
-        await task
 
-    await run_two_ticks()
-    lanes = [(p["key"], p["lane"]) for p in posted]
-    assert ("silent:x", "chief") in lanes and ("price_spike:start:s", "chris") in lanes
-    # tick 1: the start (pending first) fails to post, the chief alert posts; tick 2: the start posts,
-    # the chief alert is inside its dedupe window. Two attempts for the start, one for the chief alert.
-    assert lanes.count(("price_spike:start:s", "chris")) == 2
-    assert lanes.count(("silent:x", "chief")) == 1
+async def test_alert_loop_retries_a_failed_tracker_alert_and_dedupes_the_rest(monkeypatch):
+    attempts = await _run_ticks(monkeypatch, 1.5, lambda n: n != 1)      # only the first send fails
+    assert attempts.count("price_spike:start:s") == 2
+    assert attempts.count("silent:x") == 1
+
+
+async def test_alert_loop_drops_a_tracker_alert_past_its_max_age(monkeypatch, capsys):
+    """REGRESSION 2026-12-28: refused alerts were retried forever, 76 of them every tick."""
+    monkeypatch.setattr(app, "PENDING_MAX_AGE", timedelta(seconds=0.9))
+    attempts = await _run_ticks(monkeypatch, 3.5, lambda n: False)       # nothing is ever delivered
+    assert attempts.count("price_spike:start:s") == 2                    # raised, retried once, dropped
+    assert "alert_dropped_undelivered" in capsys.readouterr().out
 
 
 # ---- poller_last_writes ---------------------------------------------------

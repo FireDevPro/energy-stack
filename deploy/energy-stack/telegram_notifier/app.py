@@ -1,15 +1,9 @@
-"""Energy-stack notifier: every alert goes to the Chief's alert intake.
+"""Energy-stack notifier: sends the stack's alerts straight to Telegram.
 
-Since 2026-10-20 (plan 3 of the alert-triage design in chris-brain) this service
-posts to the intake on pi-lab (INTAKE_URL, port 4014) instead of the Telegram
-API. The intake writes a ledger row and routes by the lane each alert declares:
-  chris  pass-through to Telegram with no model turn: the ComEd price-spike
-         episode alerts (Chris sheds load on them) and the 8 AM daily summary
-         (an HTML message, sent verbatim).
-  chief  everything else (silent pollers, controller down, device failures,
-         fridge anomalies, PJM feeds): the Chief triages it.
-The container name stays telegram-notifier; the Telegram token is no longer
-read here.
+Messages go to Chris from @EnergyStackBot, energy-stack's own bot. From
+2026-10-20 to 2026-12-28 this service posted to the Chief's alert intake on
+pi-lab instead; energy-stack left the intake on 2026-12-06 (Chris) and sends
+its own alerts.
 
 Two background tasks:
   1. Daily summary -- once a day at SUMMARY_HOUR (default 08:00 local), sends
@@ -21,7 +15,7 @@ Two background tasks:
        Chris 2026-10-21): one "ComEd price feed down" alert (warn) the first
        tick its silence passes COMED_SILENT_TOL_MIN, nothing while it lasts,
        one "ComEd price feed back" alert (ok) the first tick data lands again.
-       Both carry dedupe key silent:comed-poller so the Chief pairs them. A
+       Both carry dedupe key silent:comed-poller so they pair up. A
        restart mid-outage emits one more down alert, never a silent miss.
      - ComEd price spikes as EPISODES (PriceSpikeTracker): one alert when the
        5-min price first reaches PRICE_SPIKE_THRESHOLD_C, one more when it
@@ -44,7 +38,8 @@ Two background tasks:
      inputs (e.g. Eagle meter link, PJM credentials) while they are fixed.
 
 Environment variables:
-    INTAKE_URL                  The alert intake (default http://192.168.20.10:4014/alert)
+    TELEGRAM_BOT_TOKEN          Bot token (@EnergyStackBot)
+    TELEGRAM_CHAT_ID            Chat to send to
     PRICE_SPIKE_BANDS_C         Comma list of higher bands that re-alert once each (default "30,40")
     PRICE_SPIKE_END_READINGS    Consecutive readings below threshold that end an episode (default 2)
     SUMMARY_HOUR                Hour-of-day to send daily summary (default 8 = 8 AM);
@@ -68,6 +63,7 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timezone, timedelta
+from html import escape
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
@@ -85,7 +81,8 @@ def log(level: str, msg: str, **fields: Any) -> None:
 
 @dataclass(frozen=True)
 class Config:
-    intake_url: str
+    bot_token: str
+    chat_id: str
     summary_hour: int
     alert_check_interval_s: int
     poller_silent_min: int
@@ -110,7 +107,8 @@ class Config:
                 sys.exit(2)
             return v
         return Config(
-            intake_url=os.environ.get("INTAKE_URL", "http://192.168.20.10:4014/alert"),
+            bot_token=required("TELEGRAM_BOT_TOKEN"),
+            chat_id=required("TELEGRAM_CHAT_ID"),
             summary_hour=int(os.environ.get("SUMMARY_HOUR", "8")),
             alert_check_interval_s=int(os.environ.get("ALERT_CHECK_INTERVAL_S", "300")),
             poller_silent_min=int(os.environ.get("POLLER_SILENT_MIN", "10")),
@@ -140,33 +138,35 @@ def parse_window(start: str, end: str) -> tuple[date, date] | None:
     return date.fromisoformat(start.strip()), date.fromisoformat(end.strip()) if end.strip() else date.max
 
 
-# ---- The alert intake (the only destination) --------------------------------
+# ---- Telegram client -------------------------------------------------------
 
-async def post_intake(cfg: Config, alert: "Alert") -> bool:
-    """POST one alert to the Chief's intake. True on HTTP 200. The intake's
-    contract: docs/alert-intake.md in chris-brain."""
-    title = alert.title or alert.text.strip().split("\n", 1)[0]
-    payload = {
-        "source": "energy",
-        "kind": alert.kind,
-        "severity": alert.severity,
-        "title": title,
-        "body": alert.text,
-        "lane_hint": alert.lane,
-        "dedupe_key": alert.key,
-        "html": alert.html,
-    }
+def render(alert: "Alert") -> str:
+    """The Telegram HTML for one alert. A titled alert is plain text and is
+    escaped here; an untitled one carries its own HTML in `text`."""
+    if not alert.title:
+        return alert.text
+    icon = SEVERITY_ICONS.get(alert.severity, "")
+    return f"{icon} <b>{escape(alert.title, quote=False)}</b>\n{escape(alert.text, quote=False)}".strip()
+
+
+async def send_telegram(cfg: Config, alert: "Alert") -> bool:
+    """Send one alert to Chris. True on HTTP 200."""
+    url = f"https://api.telegram.org/bot{cfg.bot_token}/sendMessage"
+    payload = {"chat_id": cfg.chat_id, "text": render(alert), "parse_mode": "HTML",
+               "disable_web_page_preview": True}
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(cfg.intake_url, json=payload,
-                                     timeout=aiohttp.ClientTimeout(total=10)) as r:
+            async with session.post(url, json=payload,
+                                     timeout=aiohttp.ClientTimeout(total=15)) as r:
                 ok = r.status == 200
                 if not ok:
                     body = await r.text()
-                    log("warn", "intake_post_failed", status=r.status, body=body[:300], key=alert.key)
+                    log("warn", "telegram_send_failed", status=r.status, body=body[:300], key=alert.key)
                 return ok
     except Exception as exc:
-        log("warn", "intake_post_error", error=str(exc), error_type=type(exc).__name__, key=alert.key)
+        # The URL holds the token, and some aiohttp errors quote the URL.
+        log("warn", "telegram_send_error", error=str(exc).replace(cfg.bot_token, "***"),
+            error_type=type(exc).__name__, key=alert.key)
         return False
 
 
@@ -507,12 +507,17 @@ def build_daily_summary(query_api: Any, bucket: str, tz: ZoneInfo) -> str:
 @dataclass(frozen=True)
 class Alert:
     key: str                 # dedupe key (unique per episode event for price spikes)
-    text: str                # message body
-    title: str = ""          # first line at the intake; defaults to the body's first line
-    lane: str = "chief"      # "chief": the Chief triages; "chris": pass-through to Telegram
-    severity: str = "warn"   # the sender's own word: warn, crit, ok, info
-    kind: str = "alert"      # "message" for the daily summary (sent verbatim)
-    html: bool = False       # chris lane only: title and body are Telegram HTML
+    text: str                # body: plain text under a title, Telegram HTML without one
+    title: str = ""          # plain-text headline; empty when `text` is the whole message
+    severity: str = "warn"   # warn, ok, info: picks the icon of a titled alert
+
+
+SEVERITY_ICONS = {"warn": "⚠️", "ok": "✅", "info": "ℹ️"}
+
+# A tracker alert Telegram has not taken after this long is dropped: by then it is
+# stale news, and an unbounded queue only grows (2026-12-28: 76 undeliverable alerts
+# retried every 5 minutes, about 21,000 refused posts a day).
+PENDING_MAX_AGE = timedelta(hours=6)
 
 
 class PriceSpikeTracker:
@@ -541,7 +546,7 @@ class PriceSpikeTracker:
                 self.below = 0
                 self.bands_hit = set()
                 tag = now.strftime("%Y%m%dT%H%M%SZ")
-                out.append(Alert(key=f"price_spike:start:{tag}", lane="chris", severity="warn",
+                out.append(Alert(key=f"price_spike:start:{tag}", severity="warn",
                                  title=f"ComEd price spike: {price:.1f}¢/kWh",
                                  text="Defer big loads if possible."))
                 out.extend(self._bands(price, tag))
@@ -555,7 +560,7 @@ class PriceSpikeTracker:
         self.below += 1
         if self.below >= self.end_readings:
             minutes = int(((now - (self.start_at or now)).total_seconds()) // 60)
-            out.append(Alert(key=f"price_spike:end:{tag}", lane="chris", severity="ok",
+            out.append(Alert(key=f"price_spike:end:{tag}", severity="ok",
                              title=f"ComEd spike over: back to {price:.1f}¢/kWh",
                              text=f"Lasted {minutes // 60}h{minutes % 60:02d}m, peak {self.peak:.1f}¢."))
             self.active = False
@@ -569,7 +574,7 @@ class PriceSpikeTracker:
         for b in self.bands_c:
             if price >= b and b not in self.bands_hit:
                 self.bands_hit.add(b)
-                out.append(Alert(key=f"price_spike:band:{b:g}:{tag}", lane="chris", severity="warn",
+                out.append(Alert(key=f"price_spike:band:{b:g}:{tag}", severity="warn",
                                  title=f"ComEd price now {price:.1f}¢/kWh, above {b:g}¢",
                                  text=f"Peak so far {self.peak:.1f}¢."))
         return out
@@ -589,7 +594,7 @@ class FeedOutageTracker:
     update(last_write, now) returns the alerts this tick earns: one down alert
     (severity warn) the first tick the silence passes the tolerance, nothing
     while it lasts, one recovery alert (severity ok) the first tick a fresh
-    write lands. Both use key silent:<poller> so the Chief pairs them. State is
+    write lands. Both use key silent:<poller> so they pair up. State is
     in memory: a restart mid-outage emits one more down, never a silent miss."""
 
     def __init__(self, poller: str, label: str, tolerance_min: float, tz: ZoneInfo) -> None:
@@ -758,7 +763,7 @@ union(tables: [baseline, recent])
             alerts.append(Alert(
                 key=f"fridge_anomaly:{channel}",
                 text=(
-                    f"❄️ <b>{name}</b> ({channel}) running "
+                    f"❄️ <b>{escape(str(name), quote=False)}</b> ({channel}) running "
                     f"<b>{ratio:.1f}× baseline</b>\n"
                     f"  • Last 6h avg: {recent:.0f} W\n"
                     f"  • 14-day baseline: {baseline:.0f} W\n"
@@ -990,9 +995,9 @@ def check_pjm_feed_failures(query_api: Any, bucket: str,
         feed = f["feed"]
         err_type = f["error_type"] or "Exception"
         err_msg = (f["error_msg"] or "").strip()
-        msg_line = f"  • Error: <code>{err_type}</code>"
+        msg_line = f"  • Error: <code>{escape(err_type, quote=False)}</code>"
         if err_msg:
-            msg_line += f": {err_msg[:200]}"
+            msg_line += f": {escape(err_msg[:200], quote=False)}"
         alerts.append(Alert(
             key=f"pjm_feed_failed:{feed}",
             text=(
@@ -1048,9 +1053,9 @@ from(bucket: "{bucket}")
         newest = rows[0]
         err_type = newest.get("error_type") or "Exception"
         err_msg = (newest.get("error_msg") or "").strip()
-        detail = f"<code>{err_type}</code>"
+        detail = f"<code>{escape(err_type, quote=False)}</code>"
         if err_msg:
-            detail += f": {err_msg[:200]}"
+            detail += f": {escape(err_msg[:200], quote=False)}"
         alerts.append(Alert(
             key=f"hvac_device:{op}",
             text=(f"🌡️ <b>HVAC device {op} failing</b> — "
@@ -1103,14 +1108,14 @@ class ProgramDriftTracker:
                 if self.alerted.get(issue) != today:
                     self.alerted[issue] = today
                     out.append(Alert(
-                        key=f"program_drift:{issue}:{today.isoformat()}", lane="chris", severity="warn",
+                        key=f"program_drift:{issue}:{today.isoformat()}", severity="warn",
                         title=PROGRAM_ISSUE_TITLES[issue],
                         text=(f"{detail}.\nRestore it on the thermostat. During the experiment "
                               "this is a protocol deviation to log.")))
             elif issue in self.alerted:
                 del self.alerted[issue]
                 out.append(Alert(
-                    key=f"program_drift:{issue}:ok:{now.strftime('%Y%m%dT%H%M%SZ')}", lane="chris",
+                    key=f"program_drift:{issue}:ok:{now.strftime('%Y%m%dT%H%M%SZ')}",
                     severity="ok", title=f"Resolved: {PROGRAM_ISSUE_TITLES[issue].lower()}",
                     text="The thermostat matches the frozen program again."))
         return out
@@ -1138,7 +1143,7 @@ from(bucket: "{bucket}")
 # ---- Capacity day notice (rev 5 controller) ---------------------------------
 
 class CapacityDayAnnouncer:
-    """One chris-lane notice per flagged day, sent once the controller writes
+    """One notice per flagged day, sent once the controller writes
     the flag row (the evening before, after the forecast cutoff)."""
 
     def __init__(self, tz: ZoneInfo) -> None:
@@ -1158,7 +1163,7 @@ class CapacityDayAnnouncer:
             peak = float(r.get("forecast_peak_mw") or 0) / 1000
             log_only = r.get("mode") != "active"
             out.append(Alert(
-                key=f"capacity_day:{day.isoformat()}", lane="chris", severity="info",
+                key=f"capacity_day:{day.isoformat()}", severity="info",
                 title=f"Capacity day {when} ({day.strftime('%a %b %-d')})",
                 text=(f"ComEd-zone forecast peak {peak:.1f} GW. "
                       + ("Log-only: the controller is recording what it would do, not changing the thermostat."
@@ -1201,9 +1206,7 @@ async def daily_summary_loop(cfg: Config, query_api: Any, tz: ZoneInfo, stop: as
         # Fire summary
         try:
             text = build_daily_summary(query_api, cfg.influx_bucket, tz)
-            ok = await post_intake(cfg, Alert(key=f"daily_summary:{now_local.date().isoformat()}", kind="message",
-                                              lane="chris", severity="info", html=True,
-                                              title="<b>Energy summary</b>", text=text))
+            ok = await send_telegram(cfg, Alert(key=f"daily_summary:{now_local.date().isoformat()}", text=text))
             log("info", "daily_summary_sent", ok=ok)
         except Exception as exc:
             log("error", "daily_summary_failed", error=str(exc), error_type=type(exc).__name__)
@@ -1220,9 +1223,9 @@ async def alert_loop(cfg: Config, query_api: Any, stop: asyncio.Event) -> None:
     program = ProgramDriftTracker(tz)
     capacity_days = CapacityDayAnnouncer(tz)
     # Tracker alerts are one-shot (the tracker has already moved on), so they wait here
-    # until the intake takes them, outside the dedupe window (a short outage's down and
-    # back share a key); the stateless checks simply re-emit next tick.
-    pending: list[Alert] = []
+    # until Telegram takes them or PENDING_MAX_AGE passes, outside the dedupe window (a
+    # short outage's down and back share a key); the stateless checks simply re-emit next tick.
+    pending: list[tuple[datetime, Alert]] = []      # (when it was raised, the alert)
 
     def run_check(name: str, fn: Any, *args: Any) -> list[Alert]:
         try:
@@ -1234,13 +1237,15 @@ async def alert_loop(cfg: Config, query_api: Any, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
             now = datetime.now(timezone.utc)
-            pending.extend(run_check("price_spike", check_price_spike, query_api, cfg.influx_bucket, tracker, now))
-            pending.extend(filter_muted(run_check("comed_feed", check_comed_feed, query_api, cfg.influx_bucket,
-                                                  comed_feed, now), cfg.alert_mute_prefixes))
-            pending.extend(filter_muted(run_check("program_drift", check_program_drift, query_api, cfg.influx_bucket,
-                                                  program, now, cfg.program_check_window), cfg.alert_mute_prefixes))
-            pending.extend(filter_muted(run_check("capacity_day", check_capacity_day, query_api, cfg.influx_bucket,
-                                                  capacity_days, now), cfg.alert_mute_prefixes))
+            raised: list[Alert] = []
+            raised.extend(run_check("price_spike", check_price_spike, query_api, cfg.influx_bucket, tracker, now))
+            raised.extend(filter_muted(run_check("comed_feed", check_comed_feed, query_api, cfg.influx_bucket,
+                                                 comed_feed, now), cfg.alert_mute_prefixes))
+            raised.extend(filter_muted(run_check("program_drift", check_program_drift, query_api, cfg.influx_bucket,
+                                                 program, now, cfg.program_check_window), cfg.alert_mute_prefixes))
+            raised.extend(filter_muted(run_check("capacity_day", check_capacity_day, query_api, cfg.influx_bucket,
+                                                 capacity_days, now), cfg.alert_mute_prefixes))
+            pending.extend((now, a) for a in raised)
             alerts: list[Alert] = []
             alerts.extend(run_check("poller_silence", check_poller_silence, query_api, cfg.influx_bucket, cfg.poller_silent_min))
             alerts.extend(run_check("device_status", check_device_status_failures, query_api, cfg.influx_bucket))
@@ -1249,22 +1254,24 @@ async def alert_loop(cfg: Config, query_api: Any, stop: asyncio.Event) -> None:
             alerts.extend(run_check("pjm_freshness", check_pjm_feed_freshness, query_api, cfg.influx_bucket, tz))
             alerts.extend(run_check("pjm_failures", check_pjm_feed_failures, query_api, cfg.influx_bucket))
 
-            still_pending: list[Alert] = []
-            for a in pending:
-                if await post_intake(cfg, a):
+            still_pending: list[tuple[datetime, Alert]] = []
+            for raised_at, a in pending:
+                if await send_telegram(cfg, a):
                     last_sent[a.key] = now
-                    log("info", "alert_sent", key=a.key, lane=a.lane)
+                    log("info", "alert_sent", key=a.key)
+                elif now - raised_at >= PENDING_MAX_AGE:
+                    log("error", "alert_dropped_undelivered", key=a.key, raised_at=raised_at.isoformat())
                 else:
-                    still_pending.append(a)
+                    still_pending.append((raised_at, a))
             pending = still_pending
 
             for a in filter_muted(alerts, cfg.alert_mute_prefixes):
                 if a.key in last_sent and (now - last_sent[a.key]).total_seconds() < cfg.alert_dedupe_min * 60:
                     continue
-                ok = await post_intake(cfg, a)
+                ok = await send_telegram(cfg, a)
                 if ok:
                     last_sent[a.key] = now
-                    log("info", "alert_sent", key=a.key, lane=a.lane)
+                    log("info", "alert_sent", key=a.key)
         except Exception as exc:
             log("error", "alert_loop_failed", error=str(exc), error_type=type(exc).__name__)
         try:
@@ -1286,7 +1293,6 @@ async def main_async(cfg: Config) -> int:
         poller_silent_min=cfg.poller_silent_min,
         price_spike_threshold_c=cfg.price_spike_threshold_c,
         price_spike_bands_c=cfg.price_spike_bands_c,
-        intake_url=cfg.intake_url,
         program_check_window=[d.isoformat() for d in cfg.program_check_window] if cfg.program_check_window else None)
 
     influx = InfluxDBClient(url=cfg.influx_url, token=cfg.influx_token, org=cfg.influx_org)
