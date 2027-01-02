@@ -364,7 +364,9 @@ services:
     volumes:
       - loki_data:/loki
       - ./loki/loki-config.yml:/etc/loki/local-config.yaml:ro
-    command: -config.file=/etc/loki/local-config.yaml
+    # -reporting.enabled=false: no usage stats to stats.grafana.org (on by
+    # default). Set here, not in loki-config.yml, so a deploy recreates loki.
+    command: -config.file=/etc/loki/local-config.yaml -reporting.enabled=false
     # No healthcheck: since 3.4+ the image is distroless (no shell, wget or
     # curl), so a CMD-SHELL probe can never run and the container would sit at
     # "unhealthy". Check readiness from the host: curl localhost:3100/ready
@@ -383,7 +385,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
       - alloy_data:/var/lib/alloy/data
-    command: run --storage.path=/var/lib/alloy/data --server.http.listen-addr=127.0.0.1:12345 /etc/alloy/config.alloy
+    # --disable-reporting: no usage stats to stats.grafana.org (on by default).
+    command: run --disable-reporting --storage.path=/var/lib/alloy/data --server.http.listen-addr=127.0.0.1:12345 /etc/alloy/config.alloy
 
   # ---- ComfortNet HVAC pipeline (profile: mqtt) ----
   # Live publisher: github.com/Promithius-DR/comfortnet · Historical design: docs/archive/COMFORTNET_PIPELINE.md
